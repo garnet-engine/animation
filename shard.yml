@@ -6,5 +6,6 @@ description: Renderer-independent animation tracks and automations for Garnet
 
 dependencies:
   garnet-signals:
-    path: ../signals
+    github: garnet-engine/signals
+    branch: main
 
