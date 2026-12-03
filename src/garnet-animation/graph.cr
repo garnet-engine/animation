@@ -1,0 +1,799 @@
+require "json"
+require "./property_clip"
+
+module Garnet::Animation
+  # Typed parameter kinds for `AnimationGraph`.
+  enum ParameterKind
+    Float
+    Bool
+    Int
+    Trigger
+
+    def wire_name : String
+      to_s.downcase
+    end
+
+    def self.from_wire(name : String) : self
+      case name
+      when "float"   then Float
+      when "bool"    then Bool
+      when "int"     then Int
+      when "trigger" then Trigger
+      else                raise ArgumentError.new("Unknown parameter kind #{name}")
+      end
+    end
+  end
+
+  # Declaration of one parameter on an `AnimationGraph`.
+  record ParameterDef,
+    name : String,
+    kind : ParameterKind,
+    default_float : Float64 = 0.0,
+    default_bool : Bool = false,
+    default_int : Int32 = 0 do
+    def to_json_any : JSON::Any
+      default_val = case kind
+                    when .float?   then JSON::Any.new(default_float)
+                    when .bool?    then JSON::Any.new(default_bool)
+                    when .int?     then JSON::Any.new(default_int.to_i64)
+                    when .trigger? then JSON::Any.new(false)
+                    else                JSON::Any.new(0.0)
+                    end
+      JSON::Any.new({
+        "name"    => JSON::Any.new(name),
+        "kind"    => JSON::Any.new(kind.wire_name),
+        "default" => default_val,
+      })
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("ParameterDef must be an object")
+      name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("ParameterDef requires name")
+      raise ArgumentError.new("Parameter name cannot be empty") if name.strip.empty?
+      kind = ParameterKind.from_wire(obj["kind"]?.try(&.as_s?) || raise ArgumentError.new("ParameterDef requires kind"))
+      build_from_default(name, kind, obj["default"]?)
+    end
+
+    private def self.build_from_default(name : String, kind : ParameterKind, raw : JSON::Any?) : self
+      case kind
+      when .float?
+        val = raw.try { |item| item.as_f? || item.as_i64?.try(&.to_f64) } || 0.0
+        new(name, kind, default_float: val)
+      when .bool?
+        new(name, kind, default_bool: raw.try(&.as_bool?) || false)
+      when .int?
+        new(name, kind, default_int: raw.try(&.as_i?) || 0)
+      else
+        new(name, kind)
+      end
+    end
+  end
+
+  # Live typed parameter storage for a `GraphEvaluator`.
+  class ParameterSet
+    @floats = {} of String => Float64
+    @bools = {} of String => Bool
+    @ints = {} of String => Int32
+    @triggers = Set(String).new
+
+    def initialize(definitions : Enumerable(ParameterDef) = [] of ParameterDef)
+      definitions.each do |defn|
+        case defn.kind
+        when .float? then @floats[defn.name] = defn.default_float
+        when .bool?  then @bools[defn.name] = defn.default_bool
+        when .int?   then @ints[defn.name] = defn.default_int
+        end
+      end
+    end
+
+    def set_float(name : String, value : Float64) : Nil
+      @floats[name] = value
+    end
+
+    def float(name : String) : Float64
+      @floats[name]? || 0.0
+    end
+
+    def set_bool(name : String, value : Bool) : Nil
+      @bools[name] = value
+    end
+
+    def bool(name : String) : Bool
+      @bools[name]? || false
+    end
+
+    def set_int(name : String, value : Int32) : Nil
+      @ints[name] = value
+    end
+
+    def int(name : String) : Int32
+      @ints[name]? || 0
+    end
+
+    def fire_trigger(name : String) : Nil
+      @triggers << name
+    end
+
+    def triggered?(name : String) : Bool
+      @triggers.includes?(name)
+    end
+
+    def consume_trigger(name : String) : Nil
+      @triggers.delete(name)
+    end
+  end
+
+  enum ConditionOp
+    Eq
+    Neq
+    Gt
+    Gte
+    Lt
+    Lte
+    Trigger
+
+    def wire_name : String
+      to_s.downcase
+    end
+
+    def self.from_wire(name : String) : self
+      case name
+      when "eq"      then Eq
+      when "neq"     then Neq
+      when "gt"      then Gt
+      when "gte"     then Gte
+      when "lt"      then Lt
+      when "lte"     then Lte
+      when "trigger" then Trigger
+      else                raise ArgumentError.new("Unknown condition op #{name}")
+      end
+    end
+  end
+
+  # Transition condition evaluated against a `ParameterSet`.
+  record Condition,
+    parameter : String,
+    op : ConditionOp,
+    float_value : Float64? = nil,
+    bool_value : Bool? = nil,
+    int_value : Int32? = nil do
+    def satisfied?(params : ParameterSet) : Bool
+      return params.triggered?(parameter) if op.trigger?
+      if bval = bool_value
+        actual = params.bool(parameter)
+        return op.eq? ? (actual == bval) : (actual != bval)
+      end
+      if ival = int_value
+        return compare_numbers(params.int(parameter).to_f64, ival.to_f64)
+      end
+      compare_numbers(params.float(parameter), float_value || 0.0)
+    end
+
+    def to_json_any : JSON::Any
+      fields = {
+        "parameter" => JSON::Any.new(parameter),
+        "op"        => JSON::Any.new(op.wire_name),
+      }
+      if !op.trigger?
+        if bval = bool_value
+          fields["value"] = JSON::Any.new(bval)
+        elsif ival = int_value
+          fields["value"] = JSON::Any.new(ival.to_i64)
+        elsif fval = float_value
+          fields["value"] = JSON::Any.new(fval)
+        end
+      end
+      JSON::Any.new(fields)
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("Condition must be an object")
+      parameter = obj["parameter"]?.try(&.as_s?) || raise ArgumentError.new("Condition requires parameter")
+      op = ConditionOp.from_wire(obj["op"]?.try(&.as_s?) || raise ArgumentError.new("Condition requires op"))
+      return new(parameter, op) if op.trigger?
+      raw = obj["value"]? || raise ArgumentError.new("Condition requires value")
+      if (bval = raw.as_bool?) != nil
+        new(parameter, op, bool_value: bval)
+      elsif ival = raw.as_i?
+        new(parameter, op, float_value: ival.to_f64, int_value: ival)
+      elsif fval = raw.as_f?
+        new(parameter, op, float_value: fval)
+      else
+        raise ArgumentError.new("Condition value must be bool, int or float")
+      end
+    end
+
+    private def compare_numbers(lhs : Float64, rhs : Float64) : Bool
+      case op
+      when .eq?  then (lhs - rhs).abs < 1e-6
+      when .neq? then (lhs - rhs).abs >= 1e-6
+      when .gt?  then lhs > rhs
+      when .gte? then lhs >= rhs
+      when .lt?  then lhs < rhs
+      when .lte? then lhs <= rhs
+      else            false
+      end
+    end
+  end
+
+  # Evaluated weight and playback speed for one clip inside a state or blend space.
+  record ClipWeight, clip : String, weight : Float32, speed : Float64 = 1.0
+
+  record BlendSample1D, clip : String, threshold : Float64, speed : Float64 = 1.0 do
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "clip"      => JSON::Any.new(clip),
+        "threshold" => JSON::Any.new(threshold),
+        "speed"     => JSON::Any.new(speed),
+      })
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("BlendSample1D must be an object")
+      clip = obj["clip"]?.try(&.as_s?) || raise ArgumentError.new("BlendSample1D requires clip")
+      threshold = obj["threshold"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } ||
+                  raise ArgumentError.new("BlendSample1D requires threshold")
+      speed = obj["speed"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0
+      new(clip, threshold, speed)
+    end
+  end
+
+  # Linear 1D blend space (e.g. idle -> walk -> run driven by `"speed"`).
+  class BlendSpace1D
+    getter parameter : String
+    getter samples : Array(BlendSample1D)
+
+    def initialize(@parameter : String, samples : Enumerable(BlendSample1D))
+      raise ArgumentError.new("BlendSpace1D parameter cannot be empty") if @parameter.strip.empty?
+      @samples = samples.to_a.sort_by(&.threshold)
+      raise ArgumentError.new("BlendSpace1D requires at least one sample") if @samples.empty?
+    end
+
+    def evaluate(value : Float64) : Array(ClipWeight)
+      return [ClipWeight.new(@samples.first.clip, 1.0_f32, @samples.first.speed)] if @samples.size == 1 || value <= @samples.first.threshold
+      return [ClipWeight.new(@samples.last.clip, 1.0_f32, @samples.last.speed)] if value >= @samples.last.threshold
+
+      right_idx = @samples.index { |sample| sample.threshold >= value } || (@samples.size - 1)
+      left = @samples[right_idx - 1]
+      right = @samples[right_idx]
+      span = right.threshold - left.threshold
+      alpha = span > 0.0 ? ((value - left.threshold) / span).clamp(0.0, 1.0) : 1.0
+      result = [] of ClipWeight
+      result << ClipWeight.new(left.clip, (1.0 - alpha).to_f32, left.speed) if (1.0 - alpha) > 1e-5
+      result << ClipWeight.new(right.clip, alpha.to_f32, right.speed) if alpha > 1e-5
+      result
+    end
+
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "type"      => JSON::Any.new("blend1d"),
+        "parameter" => JSON::Any.new(@parameter),
+        "samples"   => JSON::Any.new(@samples.map(&.to_json_any)),
+      })
+    end
+
+    def self.from_json_any(obj : Hash(String, JSON::Any)) : self
+      parameter = obj["parameter"]?.try(&.as_s?) || raise ArgumentError.new("BlendSpace1D requires parameter")
+      raw = obj["samples"]?.try(&.as_a?) || raise ArgumentError.new("BlendSpace1D requires samples")
+      new(parameter, raw.map { |item| BlendSample1D.from_json_any(item) })
+    end
+  end
+
+  record BlendSample2D, clip : String, x : Float64, y : Float64, speed : Float64 = 1.0 do
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "clip"  => JSON::Any.new(clip),
+        "x"     => JSON::Any.new(x),
+        "y"     => JSON::Any.new(y),
+        "speed" => JSON::Any.new(speed),
+      })
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("BlendSample2D must be an object")
+      clip = obj["clip"]?.try(&.as_s?) || raise ArgumentError.new("BlendSample2D requires clip")
+      x = obj["x"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || raise ArgumentError.new("BlendSample2D requires x")
+      y = obj["y"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || raise ArgumentError.new("BlendSample2D requires y")
+      speed = obj["speed"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0
+      new(clip, x, y, speed)
+    end
+  end
+
+  # Freeform 2D directional blend space (e.g. strafe X / forward Y) using
+  # smooth inverse-distance Shepard weights with exact sample interpolation.
+  class BlendSpace2D
+    getter parameter_x : String
+    getter parameter_y : String
+    getter samples : Array(BlendSample2D)
+
+    def initialize(@parameter_x : String, @parameter_y : String, samples : Enumerable(BlendSample2D))
+      raise ArgumentError.new("BlendSpace2D parameters cannot be empty") if @parameter_x.strip.empty? || @parameter_y.strip.empty?
+      @samples = samples.to_a
+      raise ArgumentError.new("BlendSpace2D requires at least one sample") if @samples.empty?
+    end
+
+    def evaluate(x : Float64, y : Float64) : Array(ClipWeight)
+      return [ClipWeight.new(@samples.first.clip, 1.0_f32, @samples.first.speed)] if @samples.size == 1
+      @samples.each do |sample|
+        dx = x - sample.x
+        dy = y - sample.y
+        return [ClipWeight.new(sample.clip, 1.0_f32, sample.speed)] if dx * dx + dy * dy < 1e-8
+      end
+      raw_weights = @samples.map do |sample|
+        dx = x - sample.x
+        dy = y - sample.y
+        1.0 / (dx * dx + dy * dy)
+      end
+      total = raw_weights.sum
+      result = [] of ClipWeight
+      @samples.each_with_index do |sample, idx|
+        weight = (raw_weights[idx] / total).to_f32
+        result << ClipWeight.new(sample.clip, weight, sample.speed) if weight > 1e-4_f32
+      end
+      result
+    end
+
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "type"        => JSON::Any.new("blend2d"),
+        "parameter_x" => JSON::Any.new(@parameter_x),
+        "parameter_y" => JSON::Any.new(@parameter_y),
+        "samples"     => JSON::Any.new(@samples.map(&.to_json_any)),
+      })
+    end
+
+    def self.from_json_any(obj : Hash(String, JSON::Any)) : self
+      px = obj["parameter_x"]?.try(&.as_s?) || raise ArgumentError.new("BlendSpace2D requires parameter_x")
+      py = obj["parameter_y"]?.try(&.as_s?) || raise ArgumentError.new("BlendSpace2D requires parameter_y")
+      raw = obj["samples"]?.try(&.as_a?) || raise ArgumentError.new("BlendSpace2D requires samples")
+      new(px, py, raw.map { |item| BlendSample2D.from_json_any(item) })
+    end
+  end
+
+  # The motion source of one state: a single clip, a 1D blend space, or a 2D blend space.
+  class StateMotion
+    getter clip : String?
+    getter speed : Float64
+    getter? looping : Bool
+    getter blend1d : BlendSpace1D?
+    getter blend2d : BlendSpace2D?
+
+    def initialize(@clip : String? = nil, *, @speed : Float64 = 1.0, @looping : Bool = true,
+                   @blend1d : BlendSpace1D? = nil, @blend2d : BlendSpace2D? = nil)
+      sources = {@clip ? 1 : 0, @blend1d ? 1 : 0, @blend2d ? 1 : 0}.sum
+      raise ArgumentError.new("StateMotion must specify exactly one of clip, blend1d, or blend2d") unless sources == 1
+    end
+
+    def self.clip(name : String, *, speed : Float64 = 1.0, looping : Bool = true) : self
+      new(name, speed: speed, looping: looping)
+    end
+
+    def self.blend_1d(space : BlendSpace1D, *, looping : Bool = true) : self
+      new(blend1d: space, looping: looping)
+    end
+
+    def self.blend_2d(space : BlendSpace2D, *, looping : Bool = true) : self
+      new(blend2d: space, looping: looping)
+    end
+
+    def evaluate(params : ParameterSet) : Array(ClipWeight)
+      if name = @clip
+        [ClipWeight.new(name, 1.0_f32, @speed)]
+      elsif space1d = @blend1d
+        space1d.evaluate(params.float(space1d.parameter))
+      elsif space2d = @blend2d
+        space2d.evaluate(params.float(space2d.parameter_x), params.float(space2d.parameter_y))
+      else
+        [] of ClipWeight
+      end
+    end
+
+    def to_json_any : JSON::Any
+      if name = @clip
+        JSON::Any.new({
+          "type"  => JSON::Any.new("clip"),
+          "clip"  => JSON::Any.new(name),
+          "speed" => JSON::Any.new(@speed),
+          "loop"  => JSON::Any.new(@looping),
+        })
+      elsif space1d = @blend1d
+        fields = space1d.to_json_any.as_h.dup
+        fields["loop"] = JSON::Any.new(@looping)
+        JSON::Any.new(fields)
+      elsif space2d = @blend2d
+        fields = space2d.to_json_any.as_h.dup
+        fields["loop"] = JSON::Any.new(@looping)
+        JSON::Any.new(fields)
+      else
+        raise ArgumentError.new("StateMotion has no source")
+      end
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("StateMotion must be an object")
+      looping = obj["loop"]?.try(&.as_bool?) != false
+      case obj["type"]?.try(&.as_s?) || "clip"
+      when "clip"
+        clip = obj["clip"]?.try(&.as_s?) || raise ArgumentError.new("Clip motion requires clip")
+        speed = obj["speed"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0
+        self.clip(clip, speed: speed, looping: looping)
+      when "blend1d"
+        blend_1d(BlendSpace1D.from_json_any(obj), looping: looping)
+      when "blend2d"
+        blend_2d(BlendSpace2D.from_json_any(obj), looping: looping)
+      else
+        raise ArgumentError.new("Unknown state motion type #{obj["type"]?}")
+      end
+    end
+  end
+
+  # One state inside an animation graph layer.
+  record StateNode, name : String, motion : StateMotion, events : Array(ClipEvent) = [] of ClipEvent do
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "name"   => JSON::Any.new(name),
+        "motion" => motion.to_json_any,
+        "events" => JSON::Any.new(events.map(&.to_json_any)),
+      })
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("StateNode must be an object")
+      name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("StateNode requires name")
+      raise ArgumentError.new("State name cannot be empty") if name.strip.empty?
+      motion = StateMotion.from_json_any(obj["motion"]? || raise ArgumentError.new("StateNode requires motion"))
+      events = (obj["events"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipEvent.from_json_any(item) }
+      new(name, motion, events)
+    end
+  end
+
+  # One directed state transition (when `from` is `nil`, applies from any state).
+  record Transition,
+    from : String?,
+    to : String,
+    duration : Float64 = 0.2,
+    conditions : Array(Condition) = [] of Condition,
+    has_exit_time : Bool = false,
+    exit_time : Float64 = 0.9 do
+    def to_json_any : JSON::Any
+      fields = {
+        "to"            => JSON::Any.new(to),
+        "duration"      => JSON::Any.new(duration),
+        "conditions"    => JSON::Any.new(conditions.map(&.to_json_any)),
+        "has_exit_time" => JSON::Any.new(has_exit_time),
+        "exit_time"     => JSON::Any.new(exit_time),
+      }
+      from.try { |src| fields["from"] = JSON::Any.new(src) }
+      JSON::Any.new(fields)
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("Transition must be an object")
+      from = obj["from"]?.try(&.as_s?)
+      to = obj["to"]?.try(&.as_s?) || raise ArgumentError.new("Transition requires target state `to`")
+      duration = obj["duration"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 0.2
+      raise ArgumentError.new("Transition duration must be >= 0") if duration < 0.0
+      conditions = (obj["conditions"]?.try(&.as_a?) || [] of JSON::Any).map { |item| Condition.from_json_any(item) }
+      has_exit = obj["has_exit_time"]?.try(&.as_bool?) || false
+      exit_time = obj["exit_time"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 0.9
+      new(from, to, duration, conditions, has_exit, exit_time)
+    end
+  end
+
+  # Per-bone blend weights (0..1) applied when compositing an animation layer.
+  record BoneMask, name : String, weights : Hash(String, Float32) do
+    def to_json_any : JSON::Any
+      raw = {} of String => JSON::Any
+      weights.each { |bone, weight| raw[bone] = JSON::Any.new(weight.to_f64) }
+      JSON::Any.new({
+        "name"    => JSON::Any.new(name),
+        "weights" => JSON::Any.new(raw),
+      })
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("BoneMask must be an object")
+      name = obj["name"]?.try(&.as_s?) || "mask"
+      raw = obj["weights"]?.try(&.as_h?) || raise ArgumentError.new("BoneMask requires weights object")
+      weights = {} of String => Float32
+      raw.each do |bone, value|
+        weight = (value.as_f? || value.as_i64?.try(&.to_f64) || raise ArgumentError.new("Mask weight must be numeric")).to_f32
+        raise ArgumentError.new("Mask weight for #{bone} must be in 0..1") unless 0_f32 <= weight <= 1_f32
+        weights[bone] = weight
+      end
+      new(name, weights)
+    end
+  end
+
+  # One state-machine layer inside an `AnimationGraph` (e.g. Base Locomotion, Upper Body).
+  class GraphLayer
+    getter name : String
+    getter initial_state : String
+    getter states : Array(StateNode)
+    getter transitions : Array(Transition)
+    getter weight : Float32
+    getter? additive : Bool
+    getter mask : BoneMask?
+
+    def initialize(@name : String, @initial_state : String,
+                   states : Enumerable(StateNode),
+                   transitions : Enumerable(Transition) = [] of Transition,
+                   *, @weight : Float32 = 1.0_f32, @additive : Bool = false, @mask : BoneMask? = nil)
+      raise ArgumentError.new("Layer name cannot be empty") if @name.strip.empty?
+      raise ArgumentError.new("Layer weight must be in 0..1") unless 0_f32 <= @weight <= 1_f32
+      @states = states.to_a
+      @transitions = transitions.to_a
+      names = Set(String).new
+      @states.each do |state|
+        raise ArgumentError.new("Duplicate state #{state.name} in layer #{@name}") unless names.add?(state.name)
+      end
+      unless names.includes?(@initial_state)
+        raise ArgumentError.new("Initial state #{@initial_state} is not defined in layer #{@name}")
+      end
+      @transitions.each do |transition|
+        if src = transition.from
+          raise ArgumentError.new("Transition from unknown state #{src}") unless names.includes?(src)
+        end
+        raise ArgumentError.new("Transition to unknown state #{transition.to}") unless names.includes?(transition.to)
+      end
+    end
+
+    def state(name : String) : StateNode
+      @states.find(&.name.==(name)) || raise ArgumentError.new("Unknown state #{name} in layer #{@name}")
+    end
+
+    def to_json_any : JSON::Any
+      fields = {
+        "name"          => JSON::Any.new(@name),
+        "initial_state" => JSON::Any.new(@initial_state),
+        "weight"        => JSON::Any.new(@weight.to_f64),
+        "additive"      => JSON::Any.new(@additive),
+        "states"        => JSON::Any.new(@states.map(&.to_json_any)),
+        "transitions"   => JSON::Any.new(@transitions.map(&.to_json_any)),
+      }
+      @mask.try { |bone_mask| fields["mask"] = bone_mask.to_json_any }
+      JSON::Any.new(fields)
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("GraphLayer must be an object")
+      name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("GraphLayer requires name")
+      initial = obj["initial_state"]?.try(&.as_s?) || raise ArgumentError.new("GraphLayer requires initial_state")
+      weight = (obj["weight"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0).to_f32
+      additive = obj["additive"]?.try(&.as_bool?) || false
+      mask = obj["mask"]?.try { |item| item.raw.nil? ? nil : BoneMask.from_json_any(item) }
+      states = (obj["states"]?.try(&.as_a?) || [] of JSON::Any).map { |item| StateNode.from_json_any(item) }
+      transitions = (obj["transitions"]?.try(&.as_a?) || [] of JSON::Any).map { |item| Transition.from_json_any(item) }
+      new(name, initial, states, transitions, weight: weight, additive: additive, mask: mask)
+    end
+  end
+
+  # Serializable multi-layer animation state machine & blend-space graph (`.animgraph.json`).
+  class AnimationGraph
+    VERSION = 1
+
+    getter parameters : Array(ParameterDef)
+    getter layers : Array(GraphLayer)
+
+    def initialize(parameters : Enumerable(ParameterDef) = [] of ParameterDef,
+                   layers : Enumerable(GraphLayer) = [] of GraphLayer)
+      @parameters = parameters.to_a
+      @layers = layers.to_a
+      param_names = Set(String).new
+      @parameters.each do |param|
+        raise ArgumentError.new("Duplicate parameter #{param.name}") unless param_names.add?(param.name)
+      end
+      layer_names = Set(String).new
+      @layers.each do |layer|
+        raise ArgumentError.new("Duplicate layer #{layer.name}") unless layer_names.add?(layer.name)
+      end
+    end
+
+    def to_json_any : JSON::Any
+      JSON::Any.new({
+        "version"    => JSON::Any.new(VERSION.to_i64),
+        "parameters" => JSON::Any.new(@parameters.map(&.to_json_any)),
+        "layers"     => JSON::Any.new(@layers.map(&.to_json_any)),
+      })
+    end
+
+    def to_json : String
+      to_json_any.to_pretty_json + "\n"
+    end
+
+    def self.from_json(source : String | JSON::Any) : self
+      tree = source.is_a?(String) ? JSON.parse(source) : source
+      obj = tree.as_h? || raise ArgumentError.new("AnimationGraph must be a JSON object")
+      ver = obj["version"]?.try(&.as_i?) || raise ArgumentError.new("AnimationGraph requires version")
+      raise ArgumentError.new("Unsupported AnimationGraph version #{ver}") unless ver == VERSION
+      params = (obj["parameters"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ParameterDef.from_json_any(item) }
+      layers = (obj["layers"]?.try(&.as_a?) || [] of JSON::Any).map { |item| GraphLayer.from_json_any(item) }
+      new(params, layers)
+    end
+  end
+
+  record FiredEvent, layer : String, state : String, name : String, payload : String?, time : Float64
+  record ClipSample, clip : String, time : Float64, weight : Float32, looping : Bool
+
+  record LayerEvaluation,
+    layer : String,
+    state : String,
+    weight : Float32,
+    additive : Bool,
+    mask : BoneMask?,
+    from_samples : Array(ClipSample)?,
+    to_samples : Array(ClipSample),
+    blend_alpha : Float32
+
+  # Deterministic runtime evaluator for an `AnimationGraph`.
+  class GraphEvaluator
+    private class LayerRuntime
+      property current : String
+      property elapsed : Float64 = 0.0
+      property outgoing : String? = nil
+      property outgoing_elapsed : Float64 = 0.0
+      property fade_elapsed : Float64 = 0.0
+      property fade_duration : Float64 = 0.0
+
+      def initialize(@current : String)
+      end
+    end
+
+    getter graph : AnimationGraph
+    getter parameters : ParameterSet
+    @clip_durations : Hash(String, Float64)
+    @runtimes : Hash(String, LayerRuntime)
+
+    def initialize(@graph : AnimationGraph, clip_durations : Hash(String, Float64) = {} of String => Float64)
+      @parameters = ParameterSet.new(@graph.parameters)
+      @clip_durations = clip_durations.dup
+      @runtimes = {} of String => LayerRuntime
+      @graph.layers.each { |layer| @runtimes[layer.name] = LayerRuntime.new(layer.initial_state) }
+    end
+
+    def set_float(name : String, value : Float64) : Nil
+      @parameters.set_float(name, value)
+    end
+
+    def set_bool(name : String, value : Bool) : Nil
+      @parameters.set_bool(name, value)
+    end
+
+    def set_int(name : String, value : Int32) : Nil
+      @parameters.set_int(name, value)
+    end
+
+    def fire_trigger(name : String) : Nil
+      @parameters.fire_trigger(name)
+    end
+
+    def current_state(layer_name : String) : String
+      @runtimes[layer_name].current
+    end
+
+    def state_time(layer_name : String) : Float64
+      @runtimes[layer_name].elapsed
+    end
+
+    def transitioning?(layer_name : String) : Bool
+      !@runtimes[layer_name].outgoing.nil?
+    end
+
+    # Advances every layer by *delta*, evaluates transitions and collects all
+    # crossed state events in deterministic order.
+    def advance(delta : Time::Span) : Array(FiredEvent)
+      raise ArgumentError.new("Animation delta cannot be negative") if delta < Time::Span.zero
+      dt = delta.total_seconds
+      fired = [] of FiredEvent
+      @graph.layers.each do |layer|
+        advance_layer(layer, @runtimes[layer.name], dt, fired)
+      end
+      fired
+    end
+
+    # Evaluates the current blend weights and clip timestamps for every layer.
+    def evaluate : Array(LayerEvaluation)
+      @graph.layers.map do |layer|
+        rt = @runtimes[layer.name]
+        to_state = layer.state(rt.current)
+        to_samples = sample_state(to_state, rt.elapsed)
+        if out_name = rt.outgoing
+          from_samples = sample_state(layer.state(out_name), rt.outgoing_elapsed)
+          alpha = rt.fade_duration > 0.0 ? (rt.fade_elapsed / rt.fade_duration).clamp(0.0, 1.0).to_f32 : 1.0_f32
+          LayerEvaluation.new(layer.name, rt.current, layer.weight, layer.additive?, layer.mask, from_samples, to_samples, alpha)
+        else
+          LayerEvaluation.new(layer.name, rt.current, layer.weight, layer.additive?, layer.mask, nil, to_samples, 1.0_f32)
+        end
+      end
+    end
+
+    private def advance_layer(layer : GraphLayer, rt : LayerRuntime, dt : Float64, fired : Array(FiredEvent)) : Nil
+      state = layer.state(rt.current)
+      prev_time = rt.elapsed
+      speed = effective_speed(state)
+      rt.elapsed += dt * speed
+      collect_state_events(layer.name, state, prev_time, rt.elapsed, fired)
+
+      if out_name = rt.outgoing
+        rt.outgoing_elapsed += dt * effective_speed(layer.state(out_name))
+        rt.fade_elapsed += dt
+        if rt.fade_elapsed >= rt.fade_duration
+          rt.outgoing = nil
+          rt.fade_elapsed = 0.0
+          rt.fade_duration = 0.0
+        end
+      end
+
+      try_transition(layer, rt, state)
+    end
+
+    private def try_transition(layer : GraphLayer, rt : LayerRuntime, state : StateNode) : Nil
+      duration = state_duration(state)
+      normalized = duration > 0.0 ? rt.elapsed / duration : 1.0
+      layer.transitions.each do |transition|
+        next if transition.from && transition.from != rt.current
+        next if transition.to == rt.current && transition.from.nil?
+        next if transition.has_exit_time && normalized < transition.exit_time
+        next unless transition.conditions.all?(&.satisfied?(@parameters))
+
+        transition.conditions.each { |cond| @parameters.consume_trigger(cond.parameter) if cond.op.trigger? }
+        if transition.duration > 0.0
+          rt.outgoing = rt.current
+          rt.outgoing_elapsed = rt.elapsed
+          rt.fade_duration = transition.duration
+          rt.fade_elapsed = 0.0
+        else
+          rt.outgoing = nil
+          rt.fade_duration = 0.0
+          rt.fade_elapsed = 0.0
+        end
+        rt.current = transition.to
+        rt.elapsed = 0.0
+        break
+      end
+    end
+
+    private def sample_state(state : StateNode, elapsed : Float64) : Array(ClipSample)
+      weights = state.motion.evaluate(@parameters)
+      weights.map do |entry|
+        dur = @clip_durations[entry.clip]? || 0.0
+        sample_time = if dur > 0.0
+                        state.motion.looping? ? (elapsed % dur) : {elapsed, dur}.min
+                      else
+                        elapsed
+                      end
+        ClipSample.new(entry.clip, sample_time, entry.weight, state.motion.looping?)
+      end
+    end
+
+    private def effective_speed(state : StateNode) : Float64
+      weights = state.motion.evaluate(@parameters)
+      return 1.0 if weights.empty?
+      weights.sum { |entry| entry.speed * entry.weight }
+    end
+
+    private def state_duration(state : StateNode) : Float64
+      weights = state.motion.evaluate(@parameters)
+      dominant = weights.max_by?(&.weight)
+      return 1.0 unless dominant
+      @clip_durations[dominant.clip]? || 1.0
+    end
+
+    private def collect_state_events(layer_name : String, state : StateNode, from : Float64, to : Float64,
+                                     fired : Array(FiredEvent)) : Nil
+      return if state.events.empty? || to <= from
+      dur = state_duration(state)
+      return if dur <= 0.0
+      markers = state.events.compact_map do |event|
+        event.time <= dur ? Marker.new(event.time.seconds, event) : nil
+      end
+      return if markers.empty?
+      track = EventTrack(ClipEvent).new(markers)
+      mode = state.motion.looping? ? PlaybackMode::Loop : PlaybackMode::Once
+      track.crossed(from.seconds, to.seconds, duration: dur.seconds, mode: mode).each do |marker|
+        event = marker.value
+        fired << FiredEvent.new(layer_name, state.name, event.name, event.payload, event.time)
+      end
+    end
+  end
+end

@@ -76,3 +76,17 @@ Garnet::Animation.remap(5, 0, 10, 100, 200)       # => 150.0
 `ValueTween(T)` is a `Tween` that passes each sample to a block instead of a
 `Signals::State`, so a `Timeline`, `Sequence` or `Parallel` can drive plain
 objects. For ECS components, use the tweens in `garnet-ecs/gameplay`.
+
+## Property clips and animation graphs
+
+`PropertyClip` is the standalone JSON-serializable curve format (`.anim.json`):
+named numeric/vector tracks with linear, hold, cubic Bezier, or named `Ease`
+interpolation, plus `ClipEvent` markers queried across playhead intervals.
+
+`AnimationGraph` and `GraphEvaluator` provide a renderer-independent,
+multi-layer animation state machine (`.animgraph.json`) with:
+
+- Typed parameters (`float`, `bool`, `int`, auto-consuming `trigger`);
+- Single-clip states, `BlendSpace1D`, and `BlendSpace2D` freeform directional blending;
+- Conditional and exit-time transitions with timed crossfades;
+- Per-layer weights, additive flags, `BoneMask` weights, and deterministic `FiredEvent` emission.
