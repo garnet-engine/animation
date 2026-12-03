@@ -335,5 +335,6 @@ end
 
 require "./garnet-animation/ease"
 require "./garnet-animation/interpolation"
+require "./garnet-animation/curve"
 require "./garnet-animation/property_clip"
 require "./garnet-animation/graph"

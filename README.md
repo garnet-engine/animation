@@ -77,6 +77,36 @@ Garnet::Animation.remap(5, 0, 10, 100, 200)       # => 150.0
 `Signals::State`, so a `Timeline`, `Sequence` or `Parallel` can drive plain
 objects. For ECS components, use the tweens in `garnet-ecs/gameplay`.
 
+## Curves with weighted tangents
+
+`Curve` is a scalar curve in absolute time and value units, for curve
+editors and authored channels. Each `CurveKey` picks its interpolation to
+the next key (`Constant`, `Linear` or `Bezier`) and a `TangentMode`:
+
+- `Auto`: Catmull-Rom slopes, flat at the ends and at local extremes, and
+  limited so a segment never overshoots its keys;
+- `Flat`: zero slope;
+- `Linear`: slopes that point at the neighbouring keys;
+- `Aligned` and `Free`: the stored `in_slope` and `out_slope` (editors keep
+  aligned slopes equal; free tangents are "broken").
+
+Tangents are weighted: `in_weight` and `out_weight` (`0..1`, default `1/3`)
+set how far each handle reaches as a fraction of its segment, so handles can
+be lengthened as well as rotated.
+
+```crystal
+curve = Garnet::Animation::Curve.new([
+  Garnet::Animation::CurveKey.new(0.0, 0.0),
+  Garnet::Animation::CurveKey.new(1.0, 10.0, tangent_mode: :flat),
+  Garnet::Animation::CurveKey.new(2.0, 4.0, :constant),
+])
+curve.sample(0.5)       # eased toward 10
+curve.out_handle(0)     # => {time, value} of the first key's out handle
+curve.value_range       # => {min, max}, including Bezier overshoot
+```
+
+`Curve#to_json_any` and `Curve.from_json_any` read and write an array of keys.
+
 ## Property clips and animation graphs
 
 `PropertyClip` is the standalone JSON-serializable curve format (`.anim.json`):
