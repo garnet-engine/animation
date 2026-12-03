@@ -65,8 +65,8 @@ module Garnet::Animation
     end
   end
 
-  # An owner-driven automation that passes each sample to a block instead of a
-  # `Signals::State`.
+  # An owner-driven automation that passes each sample to a block instead of
+  # holding it like `Tween`.
   #
   # Use it to drive plain objects, ECS components or engine handles from a
   # `Timeline`, `Sequence` or `Parallel`.

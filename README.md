@@ -1,13 +1,14 @@
 # Garnet Animation
 
-`garnet-animation` provides renderer-independent, explicit-time animation over
-`garnet-signals`. Tracks are immutable functions of time; binding a track to a
-time signal creates a lazy computed value.
+`garnet-animation` provides renderer-independent, explicit-time animation.
+Tracks are immutable functions of time. Everything is pull-based: a
+`Timeline` holds its time as a plain value with a `revision` counter, and
+anything derived from it resamples only when that revision changes.
 
 ```crystal
 require "garnet-animation"
 
-time = Garnet::Signals::State.new(0.seconds)
+timeline = Garnet::Animation::Timeline.new(1.second)
 track = Garnet::Animation::Track(Float32).new([
   Garnet::Animation::Keyframe.new(
     0.seconds,
@@ -17,30 +18,32 @@ track = Garnet::Animation::Track(Float32).new([
   Garnet::Animation::Keyframe.new(1.second, 100_f32),
 ]) { |from, to, amount| from + (to - from) * amount }
 
-x = track.bind(time)
-time.set(500.milliseconds)
-puts x.get
+x = track.bind(timeline)
+timeline.seek(500.milliseconds)
+puts x.value
 ```
 
 Tracks clamp outside their keyframe range and support linear, hold, and cubic
 Bezier timing. Callers provide interpolation, keeping the core useful for any
 value type without depending on graphics or math shards. `Tracks.float32` and
 `Tracks.float64` provide the common scalar interpolation forms.
+`Track#bind(timeline)` returns a `Binding(T)` whose `value` resamples the track
+when the timeline's `revision` moved, and whose own `revision` increments when
+the sampled value changes.
 
-`Tween(T)` is an owner-driven automation that writes sampled values into a
-`Signals::State(T)`. It owns elapsed time but no clock or update loop; game code,
-an ECS system, or a future timeline advances it explicitly. Seeking and resetting
-produce the same result for the same time.
+`Tween(T)` is an owner-driven automation that holds its sampled `value`, with
+a `revision` that increments when the value changes. It owns elapsed time but no
+clock or update loop; game code, an ECS system, or a timeline advances it
+explicitly. Seeking and resetting produce the same result for the same time.
 
-`Timeline` owns an explicit `Signals::State(Time::Span)` and supports once,
-loop, and ping-pong playback. It advances only when its owner calls `advance`;
-seeking is deterministic and does not depend on wall-clock time. Construct a
-timeline with an `Automation`, or call `attach`, to publish imperative target
-updates in the same signal batch as its time value.
+`Timeline` owns an explicit `time` and supports once, loop, and ping-pong
+playback. It advances only when its owner calls `advance`; seeking is
+deterministic and does not depend on wall-clock time. Construct a timeline with
+an `Automation`, or call `attach`, to seek it every time the timeline moves.
 
 `Sequence`, `Parallel`, and finite `Repeat` compose any `Automation`, including
-tweens and other groups. Seeking a group updates all affected states inside one
-signal batch, so observers never see a partially evaluated pose.
+tweens and other groups. Seeking a group updates every affected automation
+before it returns, so readers never see a partially evaluated pose.
 
 Use `EventTrack(T)` for typed markers such as sound cues or gameplay events.
 `timeline.advance(delta, markers)` updates the timeline and returns crossed
@@ -73,8 +76,8 @@ Garnet::Animation.smoothstep(0, 10, 5)            # => 0.5
 Garnet::Animation.remap(5, 0, 10, 100, 200)       # => 150.0
 ```
 
-`ValueTween(T)` is a `Tween` that passes each sample to a block instead of a
-`Signals::State`, so a `Timeline`, `Sequence` or `Parallel` can drive plain
+`ValueTween(T)` is a tween that passes each sample to a block instead of
+holding it, so a `Timeline`, `Sequence` or `Parallel` can drive plain
 objects. For ECS components, use the tweens in `garnet-ecs/gameplay`.
 
 ## Curves with weighted tangents
