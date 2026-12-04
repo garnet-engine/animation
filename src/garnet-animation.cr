@@ -1,4 +1,3 @@
-require "garnet-signals"
 require "./garnet-animation/event_track"
 
 module Garnet::Animation
@@ -126,8 +125,56 @@ module Garnet::Animation
       @keyframes.last.time
     end
 
-    def bind(time : Signals::Readable(Time::Span)) : Signals::Computed(T)
-      Signals::Computed.new { sample(time.get) }
+    # Returns a `Binding` that samples this track at *timeline*'s time,
+    # resampling only when the timeline's `Timeline#revision` changes.
+    def bind(timeline : Timeline) : Binding(T)
+      Binding(T).new(self, timeline)
+    end
+  end
+
+  # A track sampled at a timeline's current time.
+  #
+  # Pull-based: `#value` compares the timeline's revision with the one it last
+  # sampled at and resamples only when they differ. `#revision` increments when
+  # the sampled value changes, so a system can cache work derived from it.
+  #
+  # ```
+  # x = track.bind(timeline)
+  # timeline.play
+  # timeline.advance(16.milliseconds)
+  # sprite.x = x.value
+  # ```
+  class Binding(T)
+    getter track : Track(T)
+    getter timeline : Timeline
+    @value : T
+    @sampled_at : UInt64
+    @revision = 0_u64
+
+    def initialize(@track : Track(T), @timeline : Timeline)
+      @value = @track.sample(@timeline.time)
+      @sampled_at = @timeline.revision
+    end
+
+    # The track's value at the timeline's current time.
+    def value : T
+      refresh
+      @value
+    end
+
+    # Increments each time the sampled value changes.
+    def revision : UInt64
+      refresh
+      @revision
+    end
+
+    private def refresh : Nil
+      return if @sampled_at == @timeline.revision
+      @sampled_at = @timeline.revision
+      next_value = @track.sample(@timeline.time)
+      return if next_value == @value
+      @value = next_value
+      @revision &+= 1
     end
   end
 
@@ -141,12 +188,21 @@ module Garnet::Animation
     end
   end
 
-  # An owner-driven automation. It has no clock or scheduler of its own.
+  # An owner-driven automation that holds its current value. It has no clock
+  # or scheduler of its own.
+  #
+  # Read `#value` after advancing; `#revision` increments whenever the value
+  # changes, so callers can skip work when it didn't. Use `ValueTween` to push
+  # each sample into another object instead.
   class Tween(T) < Automation
     getter elapsed : Time::Span
     getter duration : Time::Span
+    # The value at `#elapsed`.
+    getter value : T
+    # Increments each time `#value` changes.
+    getter revision = 0_u64
 
-    def initialize(@target : Signals::State(T), from : T, to : T,
+    def initialize(from : T, to : T,
                    @duration : Time::Span, easing : Easing = Linear.instance,
                    &interpolate : T, T, Float64 -> T)
       raise ArgumentError.new("Tween duration must be positive") unless @duration > Time::Span.zero
@@ -155,7 +211,7 @@ module Garnet::Animation
         Keyframe.new(@duration, to),
       ], &interpolate)
       @elapsed = Time::Span.zero
-      @target.set(from)
+      @value = from
     end
 
     def advance(delta : Time::Span) : Nil
@@ -165,7 +221,10 @@ module Garnet::Animation
 
     def seek(time : Time::Span) : Nil
       @elapsed = time.clamp(Time::Span.zero, @duration)
-      @target.set(@track.sample(@elapsed))
+      next_value = @track.sample(@elapsed)
+      return if next_value == @value
+      @value = next_value
+      @revision &+= 1
     end
 
     def reset : Nil
@@ -178,8 +237,13 @@ module Garnet::Animation
   end
 
   # Explicit owner-driven clock shared by any number of bound tracks.
+  #
+  # `#time` is a plain value; `#revision` increments whenever it changes, so
+  # `Binding`s and systems resample only after the timeline moved.
   class Timeline
-    getter time : Signals::State(Time::Span)
+    getter time : Time::Span = Time::Span.zero
+    # Increments each time `#time` changes.
+    getter revision = 0_u64
     getter duration : Time::Span
     getter mode : PlaybackMode
     getter? playing = false
@@ -189,7 +253,6 @@ module Garnet::Animation
 
     def initialize(@duration : Time::Span, @mode = PlaybackMode::Once)
       raise ArgumentError.new("Timeline duration must be positive") unless @duration > Time::Span.zero
-      @time = Signals::State.new(Time::Span.zero)
     end
 
     def initialize(automation : Automation, @mode = PlaybackMode::Once)
@@ -199,7 +262,7 @@ module Garnet::Animation
 
     def attach(automation : Automation) : self
       @automations << automation
-      automation.seek(@time.get.clamp(Time::Span.zero, automation.duration))
+      automation.seek(@time.clamp(Time::Span.zero, automation.duration))
       self
     end
 
@@ -258,10 +321,11 @@ module Garnet::Animation
 
     private def publish(nanoseconds : Int64) : Nil
       value = Time::Span.new(nanoseconds: nanoseconds)
-      Signals.batch do
-        @time.set(value)
-        @automations.each { |automation| automation.seek(value.clamp(Time::Span.zero, automation.duration)) }
+      unless value == @time
+        @time = value
+        @revision &+= 1
       end
+      @automations.each { |automation| automation.seek(value.clamp(Time::Span.zero, automation.duration)) }
     end
   end
 
@@ -276,23 +340,21 @@ module Garnet::Animation
 
     def seek(time : Time::Span) : Nil
       position = time.clamp(Time::Span.zero, @duration)
-      Signals.batch do
-        if position >= @duration
-          @automations.each { |automation| automation.seek(automation.duration) }
-          next
-        end
-
-        offset = Time::Span.zero
-        active = 0
-        @automations.each_with_index do |automation, index|
-          break if position < offset + automation.duration
-          offset += automation.duration
-          active = index + 1
-        end
-        @automations[(active + 1)..]?.try(&.reverse_each { |automation| automation.reset })
-        @automations[0...active].each { |automation| automation.seek(automation.duration) }
-        @automations[active].seek(position - offset)
+      if position >= @duration
+        @automations.each { |automation| automation.seek(automation.duration) }
+        return
       end
+
+      offset = Time::Span.zero
+      active = 0
+      @automations.each_with_index do |automation, index|
+        break if position < offset + automation.duration
+        offset += automation.duration
+        active = index + 1
+      end
+      @automations[(active + 1)..]?.try(&.reverse_each { |automation| automation.reset })
+      @automations[0...active].each { |automation| automation.seek(automation.duration) }
+      @automations[active].seek(position - offset)
     end
   end
 
@@ -307,9 +369,7 @@ module Garnet::Animation
 
     def seek(time : Time::Span) : Nil
       position = time.clamp(Time::Span.zero, @duration)
-      Signals.batch do
-        @automations.each { |automation| automation.seek(position.clamp(Time::Span.zero, automation.duration)) }
-      end
+      @automations.each { |automation| automation.seek(position.clamp(Time::Span.zero, automation.duration)) }
     end
   end
 

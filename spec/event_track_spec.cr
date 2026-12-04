@@ -17,7 +17,7 @@ describe Garnet::Animation::EventTrack(Symbol) do
     timeline.seek(750.milliseconds)
     timeline.play
     timeline.advance(1500.milliseconds, track).map(&.value).should eq([:step, :step])
-    timeline.time.get.should eq(250.milliseconds)
+    timeline.time.should eq(250.milliseconds)
     timeline.advance(1.millisecond, track).should be_empty
   end
 end

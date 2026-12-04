@@ -4,8 +4,3 @@ crystal: ">= 1.19.1"
 license: MIT
 description: Renderer-independent animation tracks and automations for Garnet
 
-dependencies:
-  garnet-signals:
-    github: garnet-engine/signals
-    branch: main
-

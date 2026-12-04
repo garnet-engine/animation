@@ -40,14 +40,20 @@ module Garnet::AnimationSpec
       track.sample(2.seconds).should eq(30.0)
     end
 
-    it "binds sampling to a time signal" do
-      time = Garnet::Signals::State.new(0.seconds)
-      value = AnimationSpec.float_track.bind(time)
-      value.get.should eq(10.0)
+    it "binds sampling to a timeline and resamples on revision change" do
+      timeline = Garnet::Animation::Timeline.new(2.seconds)
+      value = AnimationSpec.float_track.bind(timeline)
+      value.value.should eq(10.0)
+      value.revision.should eq(0_u64)
 
-      time.set(500.milliseconds)
-      value.get.should eq(15.0)
+      timeline.seek(500.milliseconds)
+      value.value.should eq(15.0)
       value.revision.should eq(1_u64)
+
+      timeline.seek(3.seconds) # clamps to 2s, the last keyframe
+      timeline.seek(2.seconds)
+      value.value.should eq(30.0)
+      value.revision.should eq(2_u64)
     end
 
     it "rejects empty and unordered keyframes" do
