@@ -427,14 +427,18 @@ module Garnet::Animation
     end
   end
 
-  # One state inside an animation graph layer.
-  record StateNode, name : String, motion : StateMotion, events : Array(ClipEvent) = [] of ClipEvent do
+  # One state inside an animation graph layer. `position` is where graph
+  # editors draw it (canvas units); the runtime ignores it.
+  record StateNode, name : String, motion : StateMotion, events : Array(ClipEvent) = [] of ClipEvent,
+    position : Tuple(Float64, Float64)? = nil do
     def to_json_any : JSON::Any
-      JSON::Any.new({
+      fields = {
         "name"   => JSON::Any.new(name),
         "motion" => motion.to_json_any,
         "events" => JSON::Any.new(events.map(&.to_json_any)),
-      })
+      }
+      position.try { |(x, y)| fields["position"] = JSON::Any.new([JSON::Any.new(x), JSON::Any.new(y)]) }
+      JSON::Any.new(fields)
     end
 
     def self.from_json_any(node : JSON::Any) : self
@@ -443,7 +447,12 @@ module Garnet::Animation
       raise ArgumentError.new("State name cannot be empty") if name.strip.empty?
       motion = StateMotion.from_json_any(obj["motion"]? || raise ArgumentError.new("StateNode requires motion"))
       events = (obj["events"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipEvent.from_json_any(item) }
-      new(name, motion, events)
+      position = obj["position"]?.try(&.as_a?).try do |pair|
+        coords = pair.map { |val| val.as_f? || val.as_i64?.try(&.to_f64) || raise ArgumentError.new("State position must be numeric") }
+        raise ArgumentError.new("State position needs two numbers") unless coords.size == 2 && coords.all?(&.finite?)
+        {coords[0], coords[1]}
+      end
+      new(name, motion, events, position)
     end
   end
 
@@ -677,6 +686,19 @@ module Garnet::Animation
 
     def transitioning?(layer_name : String) : Bool
       !@runtimes[layer_name].outgoing.nil?
+    end
+
+    # The state a transition on *layer_name* is fading out of, while one runs.
+    def outgoing_state(layer_name : String) : String?
+      @runtimes[layer_name].outgoing
+    end
+
+    # How far the running transition on *layer_name* is (`0..1`), or nil
+    # when none runs.
+    def transition_progress(layer_name : String) : Float64?
+      runtime = @runtimes[layer_name]
+      return unless runtime.outgoing
+      runtime.fade_duration > 0.0 ? (runtime.fade_elapsed / runtime.fade_duration).clamp(0.0, 1.0) : 1.0
     end
 
     # Advances every layer by *delta*, evaluates transitions and collects all

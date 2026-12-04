@@ -1,14 +1,97 @@
 require "json"
 require "./ease"
 require "./event_track"
+require "./curve"
 
 module Garnet::Animation
+  # The tangent of one value component of a `PropertyKeyframe`, used by
+  # `"curve"` segments: how its slopes are chosen (`TangentMode`), the stored
+  # slopes (value change per second) of `Aligned` and `Free` tangents, and
+  # how far each handle reaches as a fraction of its segment (see `CurveKey`).
+  record KeyTangent,
+    mode : TangentMode = TangentMode::Auto,
+    in_slope : Float64 = 0.0,
+    out_slope : Float64 = 0.0,
+    in_weight : Float64 = 1.0 / 3.0,
+    out_weight : Float64 = 1.0 / 3.0 do
+    DEFAULT_WEIGHT = 1.0 / 3.0
+
+    def to_json_any : JSON::Any
+      fields = {"mode" => JSON::Any.new(mode.to_s.underscore)}
+      if mode.stored?
+        fields["in_slope"] = JSON::Any.new(in_slope)
+        fields["out_slope"] = JSON::Any.new(out_slope)
+      end
+      fields["in_weight"] = JSON::Any.new(in_weight) unless in_weight == DEFAULT_WEIGHT
+      fields["out_weight"] = JSON::Any.new(out_weight) unless out_weight == DEFAULT_WEIGHT
+      JSON::Any.new(fields)
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("Key tangent must be a JSON object")
+      raw_mode = obj["mode"]?.try(&.as_s?) || "auto"
+      mode = TangentMode.parse?(raw_mode) || raise ArgumentError.new("Unknown tangent mode #{raw_mode.inspect}")
+      number = ->(name : String, default : Float64) do
+        if raw = obj[name]?
+          raw.as_f? || raw.as_i64?.try(&.to_f64) || raise ArgumentError.new("Tangent #{name} must be a number")
+        else
+          default
+        end
+      end
+      tangent = new(mode, number.call("in_slope", 0.0), number.call("out_slope", 0.0),
+        number.call("in_weight", DEFAULT_WEIGHT), number.call("out_weight", DEFAULT_WEIGHT))
+      tangent.check
+      tangent
+    end
+
+    # Raises `ArgumentError` unless the slopes are finite and the weights within `0..1`.
+    def check : Nil
+      raise ArgumentError.new("Tangent slopes must be finite") unless in_slope.finite? && out_slope.finite?
+      unless 0.0 <= in_weight <= 1.0 && 0.0 <= out_weight <= 1.0
+        raise ArgumentError.new("Tangent weights must be within 0..1")
+      end
+    end
+  end
+
   # One keyframe in a serialized `.anim.json` property or bone track.
+  #
+  # `easing` says how the track moves from this key to the next:
+  #
+  # * `"linear"`, `"hold"` (constant), a named `Ease` (`"ease_out"`,
+  #   `"out_back"`…) or `"bezier"` with normalized `control` points
+  #   `[x1, y1, x2, y2]` (CSS style), the same for every value component;
+  # * `"curve"`: a cubic Bezier per value component through this key's out
+  #   tangent and the next key's in tangent, as `Curve` evaluates it.
+  #   `tangents` holds one `KeyTangent` per value component (`Auto` when
+  #   left out). This is the model curve editors key in.
   record PropertyKeyframe,
     time : Float64,
     values : Array(Float64),
     easing : String = "linear",
-    control : Array(Float64)? = nil do
+    control : Array(Float64)? = nil,
+    tangents : Array(KeyTangent)? = nil do
+    # The easing of Bezier segments with per-component tangents.
+    CURVE = "curve"
+
+    # The interpolation this key's easing gives its segment in a `Curve`.
+    def interpolation : CurveInterpolation
+      case easing
+      when "hold"   then CurveInterpolation::Constant
+      when "linear" then CurveInterpolation::Linear
+      else               CurveInterpolation::Bezier
+      end
+    end
+
+    # The tangent of value component *component* (`Auto` when unset).
+    def tangent(component : Int32) : KeyTangent
+      tangents.try(&.[component]?) || KeyTangent.new
+    end
+
+    # Whether this key's segment uses per-component tangents (`"curve"`).
+    def curve? : Bool
+      easing == CURVE
+    end
+
     def to_json_any : JSON::Any
       fields = {
         "time"   => JSON::Any.new(time),
@@ -16,6 +99,7 @@ module Garnet::Animation
         "easing" => JSON::Any.new(easing),
       }
       control.try { |pts| fields["control"] = JSON::Any.new(pts.map { |val| JSON::Any.new(val) }) }
+      tangents.try { |list| fields["tangents"] = JSON::Any.new(list.map(&.to_json_any)) }
       JSON::Any.new(fields)
     end
 
@@ -29,7 +113,8 @@ module Garnet::Animation
       control = obj["control"]?.try(&.as_a?).try do |arr|
         arr.map { |val| parse_number(val, "Control point must be numeric") }
       end
-      new(time, values, easing, control)
+      tangents = obj["tangents"]?.try(&.as_a?).try(&.map { |item| KeyTangent.from_json_any(item) })
+      new(time, values, easing, control, tangents)
     end
 
     private def self.parse_number(val : JSON::Any?, message : String) : Float64
@@ -39,9 +124,14 @@ module Garnet::Animation
 
   # A named animation curve targeting any numeric property or bone channel path
   # (e.g. `"hero.transform.position"`, `"bone:spine.rotation"`).
+  #
+  # Each value component also reads as a scalar `Curve` (`#channel`), the
+  # form curve editors draw and edit: `"curve"` segments exactly, and the
+  # other easings as the closest Bezier (exact for `"bezier"` controls).
   class PropertyTrack
     getter path : String
     getter keyframes : Array(PropertyKeyframe)
+    @channels : Array(Curve)? = nil
 
     def initialize(@path : String, keyframes : Enumerable(PropertyKeyframe))
       raise ArgumentError.new("Track path cannot be empty") if @path.strip.empty?
@@ -49,8 +139,12 @@ module Garnet::Animation
       raise ArgumentError.new("Track #{@path} requires at least one keyframe") if @keyframes.empty?
       arity = @keyframes.first.values.size
       @keyframes.each do |frame|
-        raise ArgumentError.new("Track #{@path} keyframe time must be >= 0") if frame.time < 0.0
+        raise ArgumentError.new("Track #{@path} keyframe time must be >= 0") if frame.time < 0.0 || !frame.time.finite?
         raise ArgumentError.new("Track #{@path} keyframes must have matching value count") if frame.values.size != arity
+        raise ArgumentError.new("Track #{@path} keyframe values must be finite") unless frame.values.all?(&.finite?)
+        if (tangents = frame.tangents) && tangents.size != arity
+          raise ArgumentError.new("Track #{@path} keyframe needs one tangent per value (#{arity}), got #{tangents.size}")
+        end
       end
       @keyframes.each_cons_pair do |left, right|
         raise ArgumentError.new("Track #{@path} keyframe times must be strictly increasing") unless left.time < right.time
@@ -65,12 +159,28 @@ module Garnet::Animation
       @keyframes.last.time
     end
 
+    # The keyframe at *time* (within a microsecond), if any.
+    def keyframe?(time : Float64) : PropertyKeyframe?
+      @keyframes.find { |frame| (frame.time - time).abs < PropertyClip::TIME_EPSILON }
+    end
+
+    # Value component *component* as a scalar curve (see the class docs).
+    def channel(component : Int32) : Curve
+      channels[component]? || raise IndexError.new("Track #{@path} has no component #{component}")
+    end
+
+    # Every value component as a scalar curve, in component order.
+    def channels : Array(Curve)
+      @channels ||= Array(Curve).new(arity) { |component| build_channel(component) }
+    end
+
     def sample(time : Float64) : Array(Float64)
       return @keyframes.first.values.dup if time <= @keyframes.first.time
       return @keyframes.last.values.dup if time >= @keyframes.last.time
       right_idx = @keyframes.index { |frame| frame.time > time } || (@keyframes.size - 1)
       left = @keyframes[right_idx - 1]
       right = @keyframes[right_idx]
+      return channels.map(&.sample(time)) if left.curve?
       span = right.time - left.time
       raw_t = span > 0.0 ? (time - left.time) / span : 1.0
       amount = resolve_easing(left.easing, left.control).transform(raw_t)
@@ -110,9 +220,61 @@ module Garnet::Animation
       end
       Linear.instance
     end
+
+    # Component *component* as curve keys. Keys of `"curve"`, `"hold"` and
+    # `"linear"` segments keep their tangents; a segment with another easing
+    # becomes a Bezier whose handles match it: exactly for `"bezier"`
+    # controls, and from the easing's slopes at its ends otherwise.
+    private def build_channel(component : Int32) : Curve
+      keys = @keyframes.map do |frame|
+        tangent = frame.tangent(component)
+        CurveKey.new(frame.time, frame.values[component], frame.interpolation, tangent.mode,
+          tangent.in_slope, tangent.out_slope, tangent.in_weight, tangent.out_weight)
+      end
+      legacy = (0...@keyframes.size - 1).select do |index|
+        frame = @keyframes[index]
+        !frame.curve? && frame.interpolation.bezier?
+      end
+      return Curve.new(keys) if legacy.empty?
+      base = Curve.new(keys)
+      ins = Array(Float64).new(keys.size) { |index| base.in_slope(index) }
+      outs = Array(Float64).new(keys.size) { |index| base.out_slope(index) }
+      in_weights = keys.map(&.in_weight)
+      out_weights = keys.map(&.out_weight)
+      freed = Set(Int32).new
+      legacy.each do |index|
+        span = keys[index + 1].time - keys[index].time
+        delta = keys[index + 1].value - keys[index].value
+        x1, y1, x2, y2 = easing_handles(@keyframes[index])
+        outs[index] = x1 > 0 ? y1 * delta / (x1 * span) : 0.0
+        out_weights[index] = x1.clamp(0.0, 1.0)
+        ins[index + 1] = x2 < 1 ? (1.0 - y2) * delta / ((1.0 - x2) * span) : 0.0
+        in_weights[index + 1] = (1.0 - x2).clamp(0.0, 1.0)
+        freed << index << index + 1
+      end
+      Curve.new(keys.map_with_index do |key, index|
+        next key unless freed.includes?(index)
+        key.copy_with(tangent_mode: TangentMode::Free, in_slope: ins[index], out_slope: outs[index],
+          in_weight: in_weights[index], out_weight: out_weights[index])
+      end)
+    end
+
+    # Normalized `{x1, y1, x2, y2}` handles for a non-curve Bezier easing.
+    private def easing_handles(frame : PropertyKeyframe) : Tuple(Float64, Float64, Float64, Float64)
+      if frame.easing == "bezier" && (control = frame.control) && control.size == 4
+        return {control[0], control[1], control[2], control[3]}
+      end
+      easing = resolve_easing(frame.easing, frame.control)
+      step = 1e-3
+      start = (easing.transform(step) - easing.transform(0.0)) / step
+      finish = (easing.transform(1.0) - easing.transform(1.0 - step)) / step
+      third = 1.0 / 3.0
+      {third, start * third, 1.0 - third, 1.0 - finish * third}
+    end
   end
 
   # One named event marker inside a `PropertyClip` or animation graph state.
+  # Events fire when playback crosses them (`PropertyClip#crossed_events`).
   record ClipEvent, time : Float64, name : String, payload : String? = nil do
     def to_json_any : JSON::Any
       fields = {
@@ -134,24 +296,48 @@ module Garnet::Animation
     end
   end
 
-  # Standalone runtime clip format for `.anim.json`: named property/bone curves
-  # plus timed event markers.
+  # A named point in a `PropertyClip` ("contact", "apex", "loop_start")
+  # that never fires: editors show it on the ruler and snap to it, and code
+  # can look its time up by name (`PropertyClip#marker_time`).
+  record ClipMarker, time : Float64, name : String do
+    def to_json_any : JSON::Any
+      JSON::Any.new({"time" => JSON::Any.new(time), "name" => JSON::Any.new(name)})
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("ClipMarker must be a JSON object")
+      time = obj["time"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } ||
+             raise ArgumentError.new("ClipMarker requires numeric time")
+      name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("ClipMarker requires name")
+      raise ArgumentError.new("ClipMarker time must be >= 0") if time < 0.0
+      raise ArgumentError.new("ClipMarker name cannot be empty") if name.strip.empty?
+      new(time, name)
+    end
+  end
+
+  # Standalone runtime clip format for `.anim.json`: named property/bone curves,
+  # timed event markers that fire, and named markers that don't.
   class PropertyClip
     VERSION = 1
+    # Keys, events and markers closer than this (seconds) share a time.
+    TIME_EPSILON = 1e-6
 
     getter name : String
     getter duration : Float64
     getter? looping : Bool
     getter tracks : Array(PropertyTrack)
     getter events : Array(ClipEvent)
+    getter markers : Array(ClipMarker)
 
     def initialize(@name : String, @duration : Float64, *, @looping : Bool = true,
                    tracks : Enumerable(PropertyTrack) = [] of PropertyTrack,
-                   events : Enumerable(ClipEvent) = [] of ClipEvent)
+                   events : Enumerable(ClipEvent) = [] of ClipEvent,
+                   markers : Enumerable(ClipMarker) = [] of ClipMarker)
       raise ArgumentError.new("Clip name cannot be empty") if @name.strip.empty?
       raise ArgumentError.new("Clip duration must be > 0") unless @duration.finite? && @duration > 0.0
       @tracks = tracks.to_a
       @events = events.to_a.sort_by(&.time)
+      @markers = markers.to_a.sort_by(&.time)
       seen = Set(String).new
       @tracks.each do |track|
         raise ArgumentError.new("Duplicate track path #{track.path}") unless seen.add?(track.path)
@@ -159,6 +345,27 @@ module Garnet::Animation
       @events.each do |event|
         raise ArgumentError.new("Event #{event.name} time #{event.time} exceeds duration #{@duration}") if event.time > @duration
       end
+      names = Set(String).new
+      @markers.each do |marker|
+        raise ArgumentError.new("Duplicate marker #{marker.name}") unless names.add?(marker.name)
+        raise ArgumentError.new("Marker #{marker.name} time #{marker.time} exceeds duration #{@duration}") if marker.time > @duration
+      end
+    end
+
+    # A copy with the given parts replaced.
+    def with(*, name : String = @name, duration : Float64 = @duration, looping : Bool = @looping,
+             tracks : Enumerable(PropertyTrack) = @tracks, events : Enumerable(ClipEvent) = @events,
+             markers : Enumerable(ClipMarker) = @markers) : PropertyClip
+      PropertyClip.new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers)
+    end
+
+    def track?(path : String) : PropertyTrack?
+      @tracks.find(&.path.==(path))
+    end
+
+    # The time of marker *name*, if the clip has it.
+    def marker_time(name : String) : Float64?
+      @markers.find(&.name.==(name)).try(&.time)
     end
 
     # Samples every track at *time* seconds (wrapping if `#looping?`).
@@ -179,14 +386,16 @@ module Garnet::Animation
     end
 
     def to_json_any : JSON::Any
-      JSON::Any.new({
+      fields = {
         "version"  => JSON::Any.new(VERSION.to_i64),
         "name"     => JSON::Any.new(@name),
         "duration" => JSON::Any.new(@duration),
         "loop"     => JSON::Any.new(@looping),
         "tracks"   => JSON::Any.new(@tracks.map(&.to_json_any)),
         "events"   => JSON::Any.new(@events.map(&.to_json_any)),
-      })
+      }
+      fields["markers"] = JSON::Any.new(@markers.map(&.to_json_any)) unless @markers.empty?
+      JSON::Any.new(fields)
     end
 
     def to_json : String
@@ -204,7 +413,8 @@ module Garnet::Animation
       looping = obj["loop"]?.try(&.as_bool?) != false
       tracks = (obj["tracks"]?.try(&.as_a?) || [] of JSON::Any).map { |item| PropertyTrack.from_json_any(item) }
       events = (obj["events"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipEvent.from_json_any(item) }
-      new(name, duration, looping: looping, tracks: tracks, events: events)
+      markers = (obj["markers"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipMarker.from_json_any(item) }
+      new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers)
     end
 
     private def wrap_time(time : Float64) : Float64

@@ -114,7 +114,29 @@ curve.value_range       # => {min, max}, including Bezier overshoot
 
 `PropertyClip` is the standalone JSON-serializable curve format (`.anim.json`):
 named numeric/vector tracks with linear, hold, cubic Bezier, or named `Ease`
-interpolation, plus `ClipEvent` markers queried across playhead intervals.
+interpolation, plus `ClipEvent` markers queried across playhead intervals and
+named `ClipMarker`s (`"markers"`) that never fire (`#marker_time("apex")`).
+
+A keyframe with `"easing": "curve"` interpolates each value component as a
+`Curve` segment, with one `KeyTangent` per component in `"tangents"` (a
+`TangentMode` plus stored slopes and weights; `Auto` when left out). This is
+the model curve editors key in, and the runtime samples it exactly as the
+editor draws it. `PropertyTrack#channel(component)` reads any track as a
+scalar `Curve`: curve segments exactly, `"bezier"` controls exactly, and
+named eases as the Bezier with their end slopes.
+
+```json
+{"time": 0.5, "values": [1.0, 2.0], "easing": "curve",
+ "tangents": [{"mode": "auto"}, {"mode": "free", "in_slope": 0.0, "out_slope": 4.0}]}
+```
+
+`ClipEdits` holds the keyframe edits editors and document operations share,
+each returning a new clip and raising `ArgumentError` when it can't apply:
+`set_keyframe`, `remove_keys`, `move_keys` (a moved key replaces one it
+lands on), `scale_keys`, `set_easing`, `set_tangents` (named-ease keys
+become curve keys with the same shape), and `copy_keys` / `paste_keys`
+(clipboard JSON with relative times). Keys are named by `KeyRef` (track
+path and time).
 
 `AnimationGraph` and `GraphEvaluator` provide a renderer-independent,
 multi-layer animation state machine (`.animgraph.json`) with:
@@ -122,4 +144,6 @@ multi-layer animation state machine (`.animgraph.json`) with:
 - Typed parameters (`float`, `bool`, `int`, auto-consuming `trigger`);
 - Single-clip states, `BlendSpace1D`, and `BlendSpace2D` freeform directional blending;
 - Conditional and exit-time transitions with timed crossfades;
-- Per-layer weights, additive flags, `BoneMask` weights, and deterministic `FiredEvent` emission.
+- Per-layer weights, additive flags, `BoneMask` weights, and deterministic `FiredEvent` emission;
+- Optional state `position`s for graph editors, and `GraphEvaluator#outgoing_state` /
+  `#transition_progress` for live debugging.

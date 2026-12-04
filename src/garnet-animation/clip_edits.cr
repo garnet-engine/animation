@@ -1,0 +1,206 @@
+require "./property_clip"
+
+module Garnet::Animation
+  # A keyframe of a `PropertyClip`, by its track path and time.
+  record KeyRef, path : String, time : Float64 do
+    def to_json_any : JSON::Any
+      JSON::Any.new({"path" => JSON::Any.new(path), "time" => JSON::Any.new(time)})
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("A key reference must be an object with path and time")
+      path = obj["path"]?.try(&.as_s?) || raise ArgumentError.new("A key reference needs a path")
+      time = obj["time"]?.try { |raw| raw.as_f? || raw.as_i64?.try(&.to_f64) } || raise ArgumentError.new("A key reference needs a time")
+      new(path, time)
+    end
+  end
+
+  # Keyframe edits on a `PropertyClip`, shared by editors (dopesheets, curve
+  # editors, sequencers) and the document operations that store them. Each
+  # returns a new clip and leaves the given one alone; an edit that can't
+  # apply raises `ArgumentError`, so callers can run a batch atomically.
+  module ClipEdits
+    extend self
+
+    # Adds *frame* to track *path*, replacing a key at the same time, and
+    # creates the track when the clip doesn't have it.
+    def set_keyframe(clip : PropertyClip, path : String, frame : PropertyKeyframe) : PropertyClip
+      track = clip.track?(path)
+      frames = track ? track.keyframes.reject { |key| same_time?(key.time, frame.time) } : [] of PropertyKeyframe
+      replace_track(clip, path, frames << frame)
+    end
+
+    # Removes the keys *refs* name. A track left with no keys is removed.
+    # Raises for a key the clip doesn't have.
+    def remove_keys(clip : PropertyClip, refs : Enumerable(KeyRef)) : PropertyClip
+      require_keys(clip, refs)
+      tracks = clip.tracks.compact_map do |track|
+        kept = track.keyframes.reject { |frame| refs.any? { |ref| ref.path == track.path && same_time?(ref.time, frame.time) } }
+        next track if kept.size == track.keyframes.size
+        PropertyTrack.new(track.path, kept) unless kept.empty?
+      end
+      clip.with(tracks: tracks)
+    end
+
+    # Moves the keys *refs* name by *offset* seconds. A moved key replaces
+    # an unmoved key it lands on. Raises if a key would go before zero.
+    def move_keys(clip : PropertyClip, refs : Enumerable(KeyRef), offset : Float64) : PropertyClip
+      retime(clip, refs) { |time| time + offset }
+    end
+
+    # Scales the times of the keys *refs* name by *factor* around *pivot*
+    # (a positive factor keeps their order).
+    def scale_keys(clip : PropertyClip, refs : Enumerable(KeyRef), factor : Float64, pivot : Float64 = 0.0) : PropertyClip
+      raise ArgumentError.new("Key scale factor must be positive") unless factor.finite? && factor > 0
+      retime(clip, refs) { |time| pivot + (time - pivot) * factor }
+    end
+
+    # Sets the easing of the keys *refs* name (`"linear"`, `"hold"`,
+    # `"curve"`, a named `Ease`, or `"bezier"` with *control*).
+    def set_easing(clip : PropertyClip, refs : Enumerable(KeyRef), easing : String, control : Array(Float64)? = nil) : PropertyClip
+      raise ArgumentError.new("Bezier easing needs four control values") if easing == "bezier" && control.try(&.size) != 4
+      edit_keys(clip, refs) do |frame, _track|
+        frame.copy_with(easing: easing, control: easing == "bezier" ? control : nil)
+      end
+    end
+
+    # Sets the tangent mode of the keys *refs* name, for value *component*
+    # or all of them. Keys whose easing was a named ease or `"bezier"`
+    # become `"curve"` keys first, keeping their shape. `Aligned` and
+    # `Free` keep the slopes the curve had, unless *in_slope* or
+    # *out_slope* (and *in_weight*, *out_weight*) say otherwise; `Aligned`
+    # makes both sides equal to the out slope.
+    def set_tangents(clip : PropertyClip, refs : Enumerable(KeyRef), mode : TangentMode, *,
+                     component : Int32? = nil, in_slope : Float64? = nil, out_slope : Float64? = nil,
+                     in_weight : Float64? = nil, out_weight : Float64? = nil) : PropertyClip
+      clip = bake_legacy(clip, refs)
+      edit_keys(clip, refs) do |frame, track|
+        index = track.keyframes.index! { |key| same_time?(key.time, frame.time) }
+        tangents = Array(KeyTangent).new(track.arity) { |part| frame.tangent(part) }
+        (component ? [component] : (0...track.arity).to_a).each do |part|
+          raise ArgumentError.new("Track #{track.path} has no component #{part}") unless 0 <= part < track.arity
+          curve = track.channel(part)
+          current = tangents[part]
+          outgoing = out_slope || curve.out_slope(index)
+          incoming = mode.aligned? ? outgoing : (in_slope || curve.in_slope(index))
+          tangent = KeyTangent.new(mode, incoming, outgoing, in_weight || current.in_weight, out_weight || current.out_weight)
+          tangent.check
+          tangents[part] = tangent
+        end
+        frame.copy_with(tangents: tangents)
+      end
+    end
+
+    # The keys *refs* name as clipboard JSON, with times relative to the
+    # earliest one: `{"keys": [{"path", "time", "keyframe"}]}`.
+    def copy_keys(clip : PropertyClip, refs : Enumerable(KeyRef)) : JSON::Any
+      require_keys(clip, refs)
+      found = refs.map do |ref|
+        track = clip.track?(ref.path) || raise ArgumentError.new("Unknown track #{ref.path}")
+        {track.path, track.keyframe?(ref.time) || raise ArgumentError.new("No keyframe at #{ref.time} on #{ref.path}")}
+      end
+      start = found.min_of?(&.[1].time) || 0.0
+      JSON::Any.new({"keys" => JSON::Any.new(found.map do |(path, frame)|
+        JSON::Any.new({"path" => JSON::Any.new(path), "time" => JSON::Any.new(frame.time - start), "keyframe" => frame.to_json_any})
+      end)})
+    end
+
+    # Pastes clipboard JSON from `#copy_keys` with its earliest key at
+    # *time*, onto the same track paths (made when missing). Pasted keys
+    # replace keys at the same times. Returns the clip and the pasted keys.
+    def paste_keys(clip : PropertyClip, data : JSON::Any, time : Float64) : Tuple(PropertyClip, Array(KeyRef))
+      entries = data["keys"]?.try(&.as_a?) || raise ArgumentError.new("Pasted keys need a keys array")
+      pasted = [] of KeyRef
+      entries.each do |entry|
+        path = entry["path"]?.try(&.as_s?) || raise ArgumentError.new("A pasted key needs a path")
+        offset = entry["time"]?.try { |raw| raw.as_f? || raw.as_i64?.try(&.to_f64) } || 0.0
+        frame = PropertyKeyframe.from_json_any(entry["keyframe"]? || raise ArgumentError.new("A pasted key needs a keyframe"))
+        frame = frame.copy_with(time: time + offset)
+        clip = set_keyframe(clip, path, frame)
+        pasted << KeyRef.new(path, frame.time)
+      end
+      {clip, pasted}
+    end
+
+    private def retime(clip : PropertyClip, refs : Enumerable(KeyRef), & : Float64 -> Float64) : PropertyClip
+      require_keys(clip, refs)
+      tracks = clip.tracks.map do |track|
+        chosen = refs.select(&.path.==(track.path))
+        next track if chosen.empty?
+        moved, kept = track.keyframes.partition { |frame| chosen.any? { |ref| same_time?(ref.time, frame.time) } }
+        moved = moved.map do |frame|
+          time = yield frame.time
+          raise ArgumentError.new("Key on #{track.path} would move before 0") if time < -PropertyClip::TIME_EPSILON
+          frame.copy_with(time: {time, 0.0}.max)
+        end
+        kept = kept.reject { |frame| moved.any? { |other| same_time?(other.time, frame.time) } }
+        PropertyTrack.new(track.path, kept + moved)
+      end
+      clip.with(tracks: tracks)
+    end
+
+    private def edit_keys(clip : PropertyClip, refs : Enumerable(KeyRef), & : PropertyKeyframe, PropertyTrack -> PropertyKeyframe) : PropertyClip
+      require_keys(clip, refs)
+      tracks = clip.tracks.map do |track|
+        next track unless refs.any?(&.path.==(track.path))
+        PropertyTrack.new(track.path, track.keyframes.map do |frame|
+          if refs.any? { |ref| ref.path == track.path && same_time?(ref.time, frame.time) }
+            yield frame, track
+          else
+            frame
+          end
+        end)
+      end
+      clip.with(tracks: tracks)
+    end
+
+    # Turns named-ease and `"bezier"` keys among *refs* into `"curve"` keys
+    # with the same shape: they and the key after each take `Free` tangents
+    # with the slopes their track's channels give them.
+    private def bake_legacy(clip : PropertyClip, refs : Enumerable(KeyRef)) : PropertyClip
+      require_keys(clip, refs)
+      tracks = clip.tracks.map do |track|
+        frames = track.keyframes.dup
+        baked = Set(Int32).new
+        track.keyframes.each_with_index do |frame, index|
+          next if frame.curve? || !frame.interpolation.bezier? || index == frames.size - 1
+          next unless refs.any? { |ref| ref.path == track.path && same_time?(ref.time, frame.time) }
+          frames[index] = frames[index].copy_with(easing: PropertyKeyframe::CURVE, control: nil)
+          baked << index << index + 1
+        end
+        next track if baked.empty?
+        baked.each do |index|
+          frames[index] = frames[index].copy_with(tangents: Array(KeyTangent).new(track.arity) do |part|
+            curve = track.channel(part)
+            key = curve.keys[index]
+            KeyTangent.new(TangentMode::Free, curve.in_slope(index), curve.out_slope(index), key.in_weight, key.out_weight)
+          end)
+        end
+        PropertyTrack.new(track.path, frames)
+      end
+      clip.with(tracks: tracks)
+    end
+
+    private def replace_track(clip : PropertyClip, path : String, frames : Array(PropertyKeyframe)) : PropertyClip
+      track = PropertyTrack.new(path, frames)
+      tracks = clip.tracks.dup
+      if index = tracks.index(&.path.==(path))
+        tracks[index] = track
+      else
+        tracks << track
+      end
+      clip.with(tracks: tracks)
+    end
+
+    private def require_keys(clip : PropertyClip, refs : Enumerable(KeyRef)) : Nil
+      refs.each do |ref|
+        track = clip.track?(ref.path) || raise ArgumentError.new("Unknown track #{ref.path}")
+        track.keyframe?(ref.time) || raise ArgumentError.new("No keyframe at #{ref.time} on #{ref.path}")
+      end
+    end
+
+    private def same_time?(left : Float64, right : Float64) : Bool
+      (left - right).abs < PropertyClip::TIME_EPSILON
+    end
+  end
+end
