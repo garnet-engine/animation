@@ -132,6 +132,7 @@ module Garnet::Animation
     getter path : String
     getter keyframes : Array(PropertyKeyframe)
     @channels : Array(Curve)? = nil
+    @easings : Array(Easing)
 
     def initialize(@path : String, keyframes : Enumerable(PropertyKeyframe))
       raise ArgumentError.new("Track path cannot be empty") if @path.strip.empty?
@@ -149,6 +150,7 @@ module Garnet::Animation
       @keyframes.each_cons_pair do |left, right|
         raise ArgumentError.new("Track #{@path} keyframe times must be strictly increasing") unless left.time < right.time
       end
+      @easings = @keyframes.map { |frame| resolve_easing(frame.easing, frame.control) }
     end
 
     def arity : Int32
@@ -174,17 +176,44 @@ module Garnet::Animation
       @channels ||= Array(Curve).new(arity) { |component| build_channel(component) }
     end
 
-    def sample(time : Float64) : Array(Float64)
-      return @keyframes.first.values.dup if time <= @keyframes.first.time
-      return @keyframes.last.values.dup if time >= @keyframes.last.time
-      right_idx = @keyframes.index { |frame| frame.time > time } || (@keyframes.size - 1)
-      left = @keyframes[right_idx - 1]
+    # Samples this track at *time* directly into *dest* without allocating.
+    # Returns the number of lanes written (`#arity`).
+    def sample_into(time : Float64, dest : Slice(Float64)) : Int32
+      count = arity
+      raise ArgumentError.new("Destination slice too small (#{dest.size} < #{count})") if dest.size < count
+      first = @keyframes.first
+      if time <= first.time
+        count.times { |i| dest[i] = first.values[i] }
+        return count
+      end
+      last = @keyframes.last
+      if time >= last.time
+        count.times { |i| dest[i] = last.values[i] }
+        return count
+      end
+      right_idx = @keyframes.bsearch_index { |frame| frame.time > time } || (@keyframes.size - 1)
+      left_idx = right_idx - 1
+      left = @keyframes[left_idx]
       right = @keyframes[right_idx]
-      return channels.map(&.sample(time)) if left.curve?
+      if left.curve?
+        curves = channels
+        count.times { |i| dest[i] = curves[i].sample(time) }
+        return count
+      end
       span = right.time - left.time
       raw_t = span > 0.0 ? (time - left.time) / span : 1.0
-      amount = resolve_easing(left.easing, left.control).transform(raw_t)
-      left.values.map_with_index { |start, idx| start + (right.values[idx] - start) * amount }
+      amount = @easings[left_idx].transform(raw_t)
+      count.times do |i|
+        start = left.values[i]
+        dest[i] = start + (right.values[i] - start) * amount
+      end
+      count
+    end
+
+    def sample(time : Float64) : Array(Float64)
+      result = Array(Float64).new(arity, 0.0)
+      sample_into(time, result.to_unsafe.to_slice(arity))
+      result
     end
 
     def to_json_any : JSON::Any
