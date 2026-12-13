@@ -159,7 +159,7 @@ module Garnet::Animation
     int_value : Int32? = nil do
     def satisfied?(params : ParameterSet) : Bool
       return params.triggered?(parameter) if op.trigger?
-      if bval = bool_value
+      unless (bval = bool_value).nil?
         actual = params.bool(parameter)
         return op.eq? ? (actual == bval) : (actual != bval)
       end
@@ -175,7 +175,7 @@ module Garnet::Animation
         "op"        => JSON::Any.new(op.wire_name),
       }
       if !op.trigger?
-        if bval = bool_value
+        if !(bval = bool_value).nil?
           fields["value"] = JSON::Any.new(bval)
         elsif ival = int_value
           fields["value"] = JSON::Any.new(ival.to_i64)

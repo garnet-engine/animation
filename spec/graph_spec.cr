@@ -127,4 +127,17 @@ describe Garnet::Animation::AnimationGraph do
     mask = evals[1].mask.should_not be_nil
     mask.weights["arm_r"].should eq(1.0_f32)
   end
+
+  it "round-trips and evaluates false boolean conditions" do
+    cond = Garnet::Animation::Condition.new("wind_gust", Garnet::Animation::ConditionOp::Eq, bool_value: false)
+    reparsed = Garnet::Animation::Condition.from_json_any(cond.to_json_any)
+    reparsed.bool_value.should be_false
+
+    params = Garnet::Animation::ParameterSet.new([
+      Garnet::Animation::ParameterDef.new("wind_gust", Garnet::Animation::ParameterKind::Bool, default_bool: true),
+    ])
+    reparsed.satisfied?(params).should be_false
+    params.set_bool("wind_gust", false)
+    reparsed.satisfied?(params).should be_true
+  end
 end
