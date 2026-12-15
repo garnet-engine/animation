@@ -357,9 +357,11 @@ module Garnet::Animation
     getter? looping : Bool
     getter blend1d : BlendSpace1D?
     getter blend2d : BlendSpace2D?
+    getter blend_mode : String
 
     def initialize(@clip : String? = nil, *, @speed : Float64 = 1.0, @looping : Bool = true,
-                   @blend1d : BlendSpace1D? = nil, @blend2d : BlendSpace2D? = nil)
+                   @blend1d : BlendSpace1D? = nil, @blend2d : BlendSpace2D? = nil, @blend_mode : String = "continuous")
+      raise ArgumentError.new("Unknown blend mode #{@blend_mode}") unless %w[continuous discrete synchronized].includes?(@blend_mode)
       sources = {@clip ? 1 : 0, @blend1d ? 1 : 0, @blend2d ? 1 : 0}.sum
       raise ArgumentError.new("StateMotion must specify exactly one of clip, blend1d, or blend2d") unless sources == 1
     end
@@ -377,6 +379,18 @@ module Garnet::Animation
     end
 
     def evaluate(params : ParameterSet) : Array(ClipWeight)
+      weights = continuous_weights(params)
+      return weights if @blend_mode == "continuous" || weights.empty?
+      [weights.max_by(&.weight).copy_with(weight: 1_f32)]
+    end
+
+    # Synchronized sheets share the first sample's cycle, irrespective of frame count.
+    def reference_clip : String?
+      return unless @blend_mode == "synchronized"
+      @blend1d.try(&.samples.first.clip) || @blend2d.try(&.samples.first.clip)
+    end
+
+    private def continuous_weights(params : ParameterSet) : Array(ClipWeight)
       if name = @clip
         [ClipWeight.new(name, 1.0_f32, @speed)]
       elsif space1d = @blend1d
@@ -399,10 +413,12 @@ module Garnet::Animation
       elsif space1d = @blend1d
         fields = space1d.to_json_any.as_h.dup
         fields["loop"] = JSON::Any.new(@looping)
+        fields["blend_mode"] = JSON::Any.new(@blend_mode) unless @blend_mode == "continuous"
         JSON::Any.new(fields)
       elsif space2d = @blend2d
         fields = space2d.to_json_any.as_h.dup
         fields["loop"] = JSON::Any.new(@looping)
+        fields["blend_mode"] = JSON::Any.new(@blend_mode) unless @blend_mode == "continuous"
         JSON::Any.new(fields)
       else
         raise ArgumentError.new("StateMotion has no source")
@@ -412,15 +428,16 @@ module Garnet::Animation
     def self.from_json_any(node : JSON::Any) : self
       obj = node.as_h? || raise ArgumentError.new("StateMotion must be an object")
       looping = obj["loop"]?.try(&.as_bool?) != false
+      mode = obj["blend_mode"]?.try(&.as_s?) || "continuous"
       case obj["type"]?.try(&.as_s?) || "clip"
       when "clip"
         clip = obj["clip"]?.try(&.as_s?) || raise ArgumentError.new("Clip motion requires clip")
         speed = obj["speed"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 1.0
         self.clip(clip, speed: speed, looping: looping)
       when "blend1d"
-        blend_1d(BlendSpace1D.from_json_any(obj), looping: looping)
+        new(blend1d: BlendSpace1D.from_json_any(obj), looping: looping, blend_mode: mode)
       when "blend2d"
-        blend_2d(BlendSpace2D.from_json_any(obj), looping: looping)
+        new(blend2d: BlendSpace2D.from_json_any(obj), looping: looping, blend_mode: mode)
       else
         raise ArgumentError.new("Unknown state motion type #{obj["type"]?}")
       end
@@ -653,9 +670,11 @@ module Garnet::Animation
     @clip_durations : Hash(String, Float64)
     @runtimes : Hash(String, LayerRuntime)
 
-    def initialize(@graph : AnimationGraph, clip_durations : Hash(String, Float64) = {} of String => Float64)
+    def initialize(@graph : AnimationGraph, clip_durations : Hash(String, Float64) = {} of String => Float64,
+                   *, @clips : Hash(String, PropertyClip) = {} of String => PropertyClip)
       @parameters = ParameterSet.new(@graph.parameters)
       @clip_durations = clip_durations.dup
+      @clips.each { |name, clip| @clip_durations[name] = clip.duration }
       @runtimes = {} of String => LayerRuntime
       @graph.layers.each { |layer| @runtimes[layer.name] = LayerRuntime.new(layer.initial_state) }
     end
@@ -711,6 +730,25 @@ module Garnet::Animation
         advance_layer(layer, @runtimes[layer.name], dt, fired)
       end
       fired
+    end
+
+    # Evaluate a transition in isolation without consuming triggers or changing runtime state.
+    def audition(layer_name : String, transition : Transition, progress : Float64) : LayerEvaluation
+      layer = @graph.layers.find(&.name.==(layer_name)) || raise ArgumentError.new("Unknown layer")
+      source = layer.state(transition.from || current_state(layer_name))
+      dest = layer.state(transition.to)
+      amount = progress.clamp(0.0, 1.0)
+      seconds = transition.duration * amount
+      start = transition.has_exit_time ? transition.exit_time * state_duration(source) : 0.0
+      LayerEvaluation.new(layer_name, dest.name, layer.weight, layer.additive?, layer.mask,
+        sample_state(source, start + seconds * effective_speed(source)),
+        sample_state(dest, seconds * effective_speed(dest)), amount.to_f32)
+    end
+
+    def normalized_time(layer_name : String) : Float64
+      layer = @graph.layers.find(&.name.==(layer_name)) || raise ArgumentError.new("Unknown layer")
+      duration = state_duration(layer.state(current_state(layer_name)))
+      duration > 0.0 ? state_time(layer_name) / duration : 1.0
     end
 
     # Evaluates the current blend weights and clip timestamps for every layer.
@@ -779,8 +817,9 @@ module Garnet::Animation
       weights = state.motion.evaluate(@parameters)
       weights.map do |entry|
         dur = @clip_durations[entry.clip]? || 0.0
+        local_time = elapsed * time_scale(state, dur)
         sample_time = if dur > 0.0
-                        state.motion.looping? ? (elapsed % dur) : {elapsed, dur}.min
+                        state.motion.looping? ? (local_time % dur) : {local_time, dur}.min
                       else
                         elapsed
                       end
@@ -794,7 +833,15 @@ module Garnet::Animation
       weights.sum { |entry| entry.speed * entry.weight }
     end
 
+    private def time_scale(state : StateNode, duration : Float64) : Float64
+      reference = state.motion.reference_clip.try { |id| @clip_durations[id]? }
+      reference && reference > 0.0 && duration > 0.0 ? duration / reference : 1.0
+    end
+
     private def state_duration(state : StateNode) : Float64
+      if reference = state.motion.reference_clip.try { |id| @clip_durations[id]? }
+        return reference
+      end
       weights = state.motion.evaluate(@parameters)
       dominant = weights.max_by?(&.weight)
       return 1.0 unless dominant
@@ -803,16 +850,22 @@ module Garnet::Animation
 
     private def collect_state_events(layer_name : String, state : StateNode, from : Float64, to : Float64,
                                      fired : Array(FiredEvent)) : Nil
-      return if state.events.empty? || to <= from
-      dur = state_duration(state)
+      return if to <= from
+      # One event source per layer during a blend prevents duplicate footfalls.
+      dominant = state.motion.evaluate(@parameters).max_by?(&.weight) || return
+      clip_events = @clips[dominant.clip]?.try(&.events)
+      events = clip_events && !clip_events.empty? ? (state.events | clip_events) : state.events
+      return if events.empty?
+      dur = @clip_durations[dominant.clip]? || 1.0
       return if dur <= 0.0
-      markers = state.events.compact_map do |event|
+      markers = events.compact_map do |event|
         event.time <= dur ? Marker.new(event.time.seconds, event) : nil
       end
       return if markers.empty?
       track = EventTrack(ClipEvent).new(markers)
       mode = state.motion.looping? ? PlaybackMode::Loop : PlaybackMode::Once
-      track.crossed(from.seconds, to.seconds, duration: dur.seconds, mode: mode).each do |marker|
+      factor = time_scale(state, dur)
+      track.crossed((from * factor).seconds, (to * factor).seconds, duration: dur.seconds, mode: mode).each do |marker|
         event = marker.value
         fired << FiredEvent.new(layer_name, state.name, event.name, event.payload, event.time)
       end
