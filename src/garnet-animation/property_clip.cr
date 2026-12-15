@@ -69,7 +69,13 @@ module Garnet::Animation
     values : Array(Float64),
     easing : String = "linear",
     control : Array(Float64)? = nil,
-    tangents : Array(KeyTangent)? = nil do
+    tangents : Array(KeyTangent)? = nil,
+    literal : JSON::Any? = nil do
+    # A held value uses the same time/key selection machinery as a curve.
+    def self.held(time : Float64, value : JSON::Any) : self
+      new(time, [0.0], "hold", literal: value)
+    end
+
     # The easing of Bezier segments with per-component tangents.
     CURVE = "curve"
 
@@ -98,6 +104,7 @@ module Garnet::Animation
         "values" => JSON::Any.new(values.map { |val| JSON::Any.new(val) }),
         "easing" => JSON::Any.new(easing),
       }
+      literal.try { |value| fields["literal"] = value }
       control.try { |pts| fields["control"] = JSON::Any.new(pts.map { |val| JSON::Any.new(val) }) }
       tangents.try { |list| fields["tangents"] = JSON::Any.new(list.map(&.to_json_any)) }
       JSON::Any.new(fields)
@@ -106,6 +113,7 @@ module Garnet::Animation
     def self.from_json_any(node : JSON::Any) : self
       obj = node.as_h? || raise ArgumentError.new("Keyframe must be a JSON object")
       time = parse_number(obj["time"]?, "Keyframe requires numeric time")
+      return held(time, obj["literal"]) if obj.has_key?("literal")
       raw_values = obj["values"]?.try(&.as_a?) || raise ArgumentError.new("Keyframe requires values array")
       raise ArgumentError.new("Keyframe values cannot be empty") if raw_values.empty?
       values = raw_values.map { |val| parse_number(val, "Keyframe value must be numeric") }
@@ -140,6 +148,9 @@ module Garnet::Animation
       raise ArgumentError.new("Track #{@path} requires at least one keyframe") if @keyframes.empty?
       arity = @keyframes.first.values.size
       @keyframes.each do |frame|
+        if invalid_literal?(frame)
+          raise ArgumentError.new("Held properties require a literal at every key and hold interpolation")
+        end
         raise ArgumentError.new("Track #{@path} keyframe time must be >= 0") if frame.time < 0.0 || !frame.time.finite?
         raise ArgumentError.new("Track #{@path} keyframes must have matching value count") if frame.values.size != arity
         raise ArgumentError.new("Track #{@path} keyframe values must be finite") unless frame.values.all?(&.finite?)
@@ -151,6 +162,19 @@ module Garnet::Animation
         raise ArgumentError.new("Track #{@path} keyframe times must be strictly increasing") unless left.time < right.time
       end
       @easings = @keyframes.map { |frame| resolve_easing(frame.easing, frame.control) }
+    end
+
+    private def invalid_literal?(frame : PropertyKeyframe) : Bool
+      frame.literal.nil? != @keyframes.first.literal.nil? || (!frame.literal.nil? && frame.easing != "hold")
+    end
+
+    def held? : Bool
+      !@keyframes.first.literal.nil?
+    end
+
+    def held_value(time : Float64) : JSON::Any
+      index = @keyframes.bsearch_index { |key| key.time > time } || @keyframes.size
+      @keyframes[{0, index - 1}.max].literal || raise ArgumentError.new("Not a held track")
     end
 
     def arity : Int32
@@ -344,6 +368,44 @@ module Garnet::Animation
     end
   end
 
+  # A one-way dependency between tracks. Resolve the order once at edit/load time.
+  record PropertyLink, source : String, target : String, scale : Float64 = 1.0, offset : Float64 = 0.0 do
+    def to_json_any : JSON::Any
+      JSON::Any.new({"source" => JSON::Any.new(source), "target" => JSON::Any.new(target),
+                     "scale" => JSON::Any.new(scale), "offset" => JSON::Any.new(offset)})
+    end
+
+    def self.from_json_any(node : JSON::Any) : self
+      obj = node.as_h? || raise ArgumentError.new("Expected property link")
+      source = obj["source"]?.try(&.as_s?) || raise ArgumentError.new("Link needs a source")
+      target = obj["target"]?.try(&.as_s?) || raise ArgumentError.new("Link needs a target")
+      new(source, target, number(obj["scale"]?, 1.0), number(obj["offset"]?, 0.0))
+    end
+
+    private def self.number(value : JSON::Any?, fallback : Float64) : Float64
+      return fallback unless value
+      value.as_f? || value.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected a number")
+    end
+
+    def self.ordered(tracks : Array(PropertyTrack), links : Enumerable(self)) : Array(self)
+      pending = links.to_a.dup
+      resolved = tracks.reject(&.held?).map(&.path).to_set
+      writers = tracks.map(&.path).to_set
+      pending.each do |link|
+        raise ArgumentError.new("Invalid link target or multiplier") if link.target.strip.empty? || !link.scale.finite? || !link.offset.finite?
+        raise ArgumentError.new("Already driven: #{link.target}") unless writers.add?(link.target)
+      end
+      ordered = [] of PropertyLink
+      until pending.empty?
+        ready, pending = pending.partition { |link| resolved.includes?(link.source) }
+        raise ArgumentError.new("Cycle or missing numeric driver: #{pending.first.source}") if ready.empty?
+        ready.each { |link| resolved << link.target }
+        ordered.concat(ready)
+      end
+      ordered
+    end
+  end
+
   # Standalone runtime clip format for `.anim.json`: named property/bone curves,
   # timed event markers that fire, and named markers that don't.
   class PropertyClip
@@ -357,14 +419,21 @@ module Garnet::Animation
     getter tracks : Array(PropertyTrack)
     getter events : Array(ClipEvent)
     getter markers : Array(ClipMarker)
+    getter links : Array(PropertyLink)
+    getter frame_rate : Float64
+    getter held_tracks : Array(PropertyTrack)
 
     def initialize(@name : String, @duration : Float64, *, @looping : Bool = true,
                    tracks : Enumerable(PropertyTrack) = [] of PropertyTrack,
                    events : Enumerable(ClipEvent) = [] of ClipEvent,
-                   markers : Enumerable(ClipMarker) = [] of ClipMarker)
+                   markers : Enumerable(ClipMarker) = [] of ClipMarker,
+                   links : Enumerable(PropertyLink) = [] of PropertyLink, @frame_rate : Float64 = 30.0)
+      raise ArgumentError.new("Frame rate must be within 1..1000") unless 1.0 <= @frame_rate <= 1000.0
       raise ArgumentError.new("Clip name cannot be empty") if @name.strip.empty?
       raise ArgumentError.new("Clip duration must be > 0") unless @duration.finite? && @duration > 0.0
       @tracks = tracks.to_a
+      @held_tracks = @tracks.select(&.held?)
+      @links = PropertyLink.ordered(@tracks, links)
       @events = events.to_a.sort_by(&.time)
       @markers = markers.to_a.sort_by(&.time)
       seen = Set(String).new
@@ -384,8 +453,9 @@ module Garnet::Animation
     # A copy with the given parts replaced.
     def with(*, name : String = @name, duration : Float64 = @duration, looping : Bool = @looping,
              tracks : Enumerable(PropertyTrack) = @tracks, events : Enumerable(ClipEvent) = @events,
-             markers : Enumerable(ClipMarker) = @markers) : PropertyClip
-      PropertyClip.new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers)
+             markers : Enumerable(ClipMarker) = @markers, links : Enumerable(PropertyLink) = @links,
+             frame_rate : Float64 = @frame_rate) : PropertyClip
+      PropertyClip.new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers, links: links, frame_rate: frame_rate)
     end
 
     def track?(path : String) : PropertyTrack?
@@ -398,11 +468,19 @@ module Garnet::Animation
     end
 
     # Samples every track at *time* seconds (wrapping if `#looping?`).
-    def sample(time : Float64) : Hash(String, Array(Float64))
-      t = wrap_time(time)
+    def sample(time : Float64, *, wrap : Bool = @looping) : Hash(String, Array(Float64))
+      t = wrap ? wrap_time(time) : time.clamp(0.0, @duration)
       result = {} of String => Array(Float64)
-      @tracks.each { |track| result[track.path] = track.sample(t) }
+      @tracks.each { |track| result[track.path] = track.sample(t) unless track.held? }
+      @links.each do |link|
+        result[link.target] = result[link.source].map { |v| v * link.scale + link.offset }
+      end
       result
+    end
+
+    def held_values(time : Float64, *, wrap : Bool = @looping) : Hash(String, JSON::Any)
+      t = wrap ? wrap_time(time) : time.clamp(0.0, @duration)
+      @held_tracks.to_h { |track| {track.path, track.held_value(t)} }
     end
 
     # Events crossed in the unwrapped playhead interval `(from, to]`.
@@ -423,6 +501,8 @@ module Garnet::Animation
         "tracks"   => JSON::Any.new(@tracks.map(&.to_json_any)),
         "events"   => JSON::Any.new(@events.map(&.to_json_any)),
       }
+      fields["links"] = JSON::Any.new(@links.map(&.to_json_any)) unless @links.empty?
+      fields["frame_rate"] = JSON::Any.new(@frame_rate) unless @frame_rate == 30.0
       fields["markers"] = JSON::Any.new(@markers.map(&.to_json_any)) unless @markers.empty?
       JSON::Any.new(fields)
     end
@@ -443,7 +523,14 @@ module Garnet::Animation
       tracks = (obj["tracks"]?.try(&.as_a?) || [] of JSON::Any).map { |item| PropertyTrack.from_json_any(item) }
       events = (obj["events"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipEvent.from_json_any(item) }
       markers = (obj["markers"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipMarker.from_json_any(item) }
-      new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers)
+      links, frame_rate = authoring_options(obj)
+      new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers, links: links, frame_rate: frame_rate)
+    end
+
+    private def self.authoring_options(obj : Hash(String, JSON::Any)) : Tuple(Array(PropertyLink), Float64)
+      links = (obj["links"]?.try { |val| val.as_a? || raise ArgumentError.new("Expected links array") } || [] of JSON::Any).map { |item| PropertyLink.from_json_any(item) }
+      frame_rate = obj["frame_rate"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected frame rate") } || 30.0
+      {links, frame_rate}
     end
 
     private def wrap_time(time : Float64) : Float64

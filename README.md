@@ -147,3 +147,29 @@ multi-layer animation state machine (`.animgraph.json`) with:
 - Per-layer weights, additive flags, `BoneMask` weights, and deterministic `FiredEvent` emission;
 - Optional state `position`s for graph editors, and `GraphEvaluator#outgoing_state` /
   `#transition_progress` for live debugging.
+
+### Shared values, held keys and graph previews
+
+A clip can supply an optional `frame_rate` (1–1000, default 30) for editor
+stepping. Time is still stored in seconds. Key one numeric track and derive
+other paths in the same sample with a clip-level `links` array, for example
+`[{"source":"lamp.power","target":"shade.glow","scale":0.5,"offset":0.1}]`.
+Each channel computes source × scale + offset. A source may fan out or be
+another link. Loading rejects cycles, missing sources and duplicate writers.
+Remove dependent links before deleting their source.
+
+Use `PropertyKeyframe.held(time, value)` for a nonnumeric JSON value such as
+a sprite sheet reference. A whole track must use held keys. Read those via
+`held_values(time)` separately from numeric `sample(time)`. Pass `wrap: false`
+to inspect a loop's final key. New fields are optional when reading old clips.
+
+Pass `clips:` to GraphEvaluator to supply durations and events. The current
+state's strongest sample contributes its cues alongside state events. Identical
+cues fire once, including across loop boundaries. The outgoing state does
+not emit during a fade. Use `audition` to inspect a transition at a fraction
+of its duration without advancing playback, firing events or consuming triggers.
+
+Blend motions default to continuous weights. Set `blend_mode` to `discrete`
+to select the strongest sample at elapsed time or `synchronized` to keep
+the same cycle fraction across clips with different lengths, using the
+first sample as the cycle duration.
