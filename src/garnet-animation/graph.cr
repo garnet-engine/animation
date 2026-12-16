@@ -30,7 +30,14 @@ module Garnet::Animation
     kind : ParameterKind,
     default_float : Float64 = 0.0,
     default_bool : Bool = false,
-    default_int : Int32 = 0 do
+    default_int : Int32 = 0, half_life : Float64 = 0.0, period : Float64 = 0.0 do
+    def validate
+      unless half_life.finite? && half_life >= 0 && period.finite? && period >= 0
+        raise ArgumentError.new("Invalid smoothing or wrap period")
+      end
+      raise ArgumentError.new("Only floats support smoothing and wrap") if !kind.float? && (half_life > 0 || period > 0)
+    end
+
     def to_json_any : JSON::Any
       default_val = case kind
                     when .float?   then JSON::Any.new(default_float)
@@ -39,11 +46,10 @@ module Garnet::Animation
                     when .trigger? then JSON::Any.new(false)
                     else                JSON::Any.new(0.0)
                     end
-      JSON::Any.new({
-        "name"    => JSON::Any.new(name),
-        "kind"    => JSON::Any.new(kind.wire_name),
-        "default" => default_val,
-      })
+      fields = {"name" => JSON::Any.new(name), "kind" => JSON::Any.new(kind.wire_name), "default" => default_val}
+      fields["half_life"] = JSON::Any.new(half_life) if half_life > 0
+      fields["period"] = JSON::Any.new(period) if period > 0
+      JSON::Any.new(fields)
     end
 
     def self.from_json_any(node : JSON::Any) : self
@@ -51,7 +57,12 @@ module Garnet::Animation
       name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("ParameterDef requires name")
       raise ArgumentError.new("Parameter name cannot be empty") if name.strip.empty?
       kind = ParameterKind.from_wire(obj["kind"]?.try(&.as_s?) || raise ArgumentError.new("ParameterDef requires kind"))
-      build_from_default(name, kind, obj["default"]?)
+      build_from_default(name, kind, obj["default"]?).copy_with(half_life: numeric(obj["half_life"]?), period: numeric(obj["period"]?)).tap(&.validate)
+    end
+
+    private def self.numeric(value : JSON::Any?) : Float64
+      return 0.0 unless value
+      value.as_f? || value.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected number")
     end
 
     private def self.build_from_default(name : String, kind : ParameterKind, raw : JSON::Any?) : self
@@ -71,19 +82,43 @@ module Garnet::Animation
 
   # Live typed parameter storage for a `GraphEvaluator`.
   class ParameterSet
+    @periods = {} of String => Float64
     @floats = {} of String => Float64
     @bools = {} of String => Bool
     @ints = {} of String => Int32
     @triggers = Set(String).new
 
+    def snapshot : self
+      copy = ParameterSet.new
+      @floats.each { |k, v| copy.set_float(k, v) }
+      @periods.each { |k, v| copy.set_period(k, v) }
+      @ints.each { |k, v| copy.set_int(k, v) }
+      @bools.each { |k, v| copy.set_bool(k, v) }
+      @triggers.each { |k| copy.fire_trigger(k) }
+      copy
+    end
+
     def initialize(definitions : Enumerable(ParameterDef) = [] of ParameterDef)
       definitions.each do |defn|
+        set_period(defn.name, defn.period) if defn.period > 0
         case defn.kind
         when .float? then @floats[defn.name] = defn.default_float
         when .bool?  then @bools[defn.name] = defn.default_bool
         when .int?   then @ints[defn.name] = defn.default_int
         end
       end
+    end
+
+    protected def set_period(name : String, period : Float64)
+      @periods[name] = period
+    end
+
+    def period(name : String) : Float64
+      @periods.fetch(name, 0.0)
+    end
+
+    def self.distance(delta : Float64, period : Float64) : Float64
+      period > 0 ? (delta + period / 2) % period - period / 2 : delta
     end
 
     def set_float(name : String, value : Float64) : Nil
@@ -249,13 +284,24 @@ module Garnet::Animation
       raise ArgumentError.new("BlendSpace1D requires at least one sample") if @samples.empty?
     end
 
-    def evaluate(value : Float64) : Array(ClipWeight)
+    def evaluate(value : Float64, period : Float64 = 0.0) : Array(ClipWeight)
+      if period > 0 && @samples.size > 1
+        first, last = @samples.first, @samples.last
+        value = first.threshold + (value - first.threshold) % period
+        if value > last.threshold
+          return interpolate(value, last, first.copy_with(threshold: first.threshold + period))
+        end
+      end
       return [ClipWeight.new(@samples.first.clip, 1.0_f32, @samples.first.speed)] if @samples.size == 1 || value <= @samples.first.threshold
       return [ClipWeight.new(@samples.last.clip, 1.0_f32, @samples.last.speed)] if value >= @samples.last.threshold
 
       right_idx = @samples.index { |sample| sample.threshold >= value } || (@samples.size - 1)
       left = @samples[right_idx - 1]
       right = @samples[right_idx]
+      interpolate(value, left, right)
+    end
+
+    private def interpolate(value, left, right)
       span = right.threshold - left.threshold
       alpha = span > 0.0 ? ((value - left.threshold) / span).clamp(0.0, 1.0) : 1.0
       result = [] of ClipWeight
@@ -312,16 +358,16 @@ module Garnet::Animation
       raise ArgumentError.new("BlendSpace2D requires at least one sample") if @samples.empty?
     end
 
-    def evaluate(x : Float64, y : Float64) : Array(ClipWeight)
+    def evaluate(x : Float64, y : Float64, period_x : Float64 = 0.0, period_y : Float64 = 0.0) : Array(ClipWeight)
       return [ClipWeight.new(@samples.first.clip, 1.0_f32, @samples.first.speed)] if @samples.size == 1
       @samples.each do |sample|
-        dx = x - sample.x
-        dy = y - sample.y
+        dx = ParameterSet.distance(x - sample.x, period_x)
+        dy = ParameterSet.distance(y - sample.y, period_y)
         return [ClipWeight.new(sample.clip, 1.0_f32, sample.speed)] if dx * dx + dy * dy < 1e-8
       end
       raw_weights = @samples.map do |sample|
-        dx = x - sample.x
-        dy = y - sample.y
+        dx = ParameterSet.distance(x - sample.x, period_x)
+        dy = ParameterSet.distance(y - sample.y, period_y)
         1.0 / (dx * dx + dy * dy)
       end
       total = raw_weights.sum
@@ -394,9 +440,9 @@ module Garnet::Animation
       if name = @clip
         [ClipWeight.new(name, 1.0_f32, @speed)]
       elsif space1d = @blend1d
-        space1d.evaluate(params.float(space1d.parameter))
+        space1d.evaluate(params.float(space1d.parameter), params.period(space1d.parameter))
       elsif space2d = @blend2d
-        space2d.evaluate(params.float(space2d.parameter_x), params.float(space2d.parameter_y))
+        space2d.evaluate(params.float(space2d.parameter_x), params.float(space2d.parameter_y), params.period(space2d.parameter_x), params.period(space2d.parameter_y))
       else
         [] of ClipWeight
       end
@@ -447,13 +493,15 @@ module Garnet::Animation
   # One state inside an animation graph layer. `position` is where graph
   # editors draw it (canvas units); the runtime ignores it.
   record StateNode, name : String, motion : StateMotion, events : Array(ClipEvent) = [] of ClipEvent,
-    position : Tuple(Float64, Float64)? = nil do
+    position : Tuple(Float64, Float64)? = nil, on_enter : String? = nil, on_exit : String? = nil do
     def to_json_any : JSON::Any
       fields = {
         "name"   => JSON::Any.new(name),
         "motion" => motion.to_json_any,
         "events" => JSON::Any.new(events.map(&.to_json_any)),
       }
+      on_enter.try { |name| fields["on_enter"] = JSON::Any.new(name) }
+      on_exit.try { |name| fields["on_exit"] = JSON::Any.new(name) }
       position.try { |(x, y)| fields["position"] = JSON::Any.new([JSON::Any.new(x), JSON::Any.new(y)]) }
       JSON::Any.new(fields)
     end
@@ -469,7 +517,7 @@ module Garnet::Animation
         raise ArgumentError.new("State position needs two numbers") unless coords.size == 2 && coords.all?(&.finite?)
         {coords[0], coords[1]}
       end
-      new(name, motion, events, position)
+      new(name, motion, events, position, obj["on_enter"]?.try(&.as_s?), obj["on_exit"]?.try(&.as_s?))
     end
   end
 
@@ -480,7 +528,21 @@ module Garnet::Animation
     duration : Float64 = 0.2,
     conditions : Array(Condition) = [] of Condition,
     has_exit_time : Bool = false,
-    exit_time : Float64 = 0.9 do
+    exit_time : Float64 = 0.9,
+    offset : Float64 = 0.0, easing : String = "linear", interruptible : Bool = true, sync_phase : Bool = false do
+    def validate
+      raise ArgumentError.new("Invalid transition timing") unless duration.finite? && duration >= 0 && exit_time.finite? && exit_time >= 0 && 0 <= offset <= 1
+      ease
+    end
+
+    private def ease : Ease
+      PropertyTrack::EASING_ALIASES[easing]? || Ease.parse?(easing) || raise ArgumentError.new("Invalid transition easing #{easing}")
+    end
+
+    def amount(progress : Float64) : Float32
+      NamedEasing.for(ease).transform(progress.clamp(0.0, 1.0)).clamp(0.0, 1.0).to_f32
+    end
+
     def to_json_any : JSON::Any
       fields = {
         "to"            => JSON::Any.new(to),
@@ -489,6 +551,10 @@ module Garnet::Animation
         "has_exit_time" => JSON::Any.new(has_exit_time),
         "exit_time"     => JSON::Any.new(exit_time),
       }
+      fields["offset"] = JSON::Any.new(offset) unless offset.zero?
+      fields["easing"] = JSON::Any.new(easing) unless easing == "linear"
+      fields["interruptible"] = JSON::Any.new(false) unless interruptible
+      fields["sync_phase"] = JSON::Any.new(true) if sync_phase
       from.try { |src| fields["from"] = JSON::Any.new(src) }
       JSON::Any.new(fields)
     end
@@ -502,7 +568,16 @@ module Garnet::Animation
       conditions = (obj["conditions"]?.try(&.as_a?) || [] of JSON::Any).map { |item| Condition.from_json_any(item) }
       has_exit = obj["has_exit_time"]?.try(&.as_bool?) || false
       exit_time = obj["exit_time"]?.try { |val| val.as_f? || val.as_i64?.try(&.to_f64) } || 0.9
-      new(from, to, duration, conditions, has_exit, exit_time)
+      with_options(obj, from, to, duration, conditions, has_exit, exit_time)
+    end
+
+    private def self.with_options(obj, from, to, duration, conditions, has_exit, exit_time)
+      offset = obj["offset"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected numeric offset") } || 0.0
+      new(from, to, duration, conditions, has_exit, exit_time, offset,
+        obj["easing"]?.try(&.as_s) || "linear", obj["interruptible"]?.try(&.as_bool) != false,
+        obj["sync_phase"]?.try(&.as_bool) || false).tap(&.validate)
+    rescue TypeCastError
+      raise ArgumentError.new("Invalid transition options")
     end
   end
 
@@ -551,17 +626,31 @@ module Garnet::Animation
       @transitions = transitions.to_a
       names = Set(String).new
       @states.each do |state|
+        state.events.each(&.validate)
         raise ArgumentError.new("Duplicate state #{state.name} in layer #{@name}") unless names.add?(state.name)
       end
       unless names.includes?(@initial_state)
         raise ArgumentError.new("Initial state #{@initial_state} is not defined in layer #{@name}")
       end
       @transitions.each do |transition|
+        transition.validate
         if src = transition.from
           raise ArgumentError.new("Transition from unknown state #{src}") unless names.includes?(src)
         end
         raise ArgumentError.new("Transition to unknown state #{transition.to}") unless names.includes?(transition.to)
       end
+    end
+
+    def unreachable : Array(String)
+      reached = Set{@initial_state}
+      loop do
+        previous = reached.size
+        @transitions.each do |edge|
+          reached << edge.to if edge.from.nil? || reached.includes?(edge.from)
+        end
+        break if previous == reached.size
+      end
+      @states.map(&.name).reject { |name| reached.includes?(name) }
     end
 
     def state(name : String) : StateNode
@@ -607,6 +696,7 @@ module Garnet::Animation
       @layers = layers.to_a
       param_names = Set(String).new
       @parameters.each do |param|
+        param.validate
         raise ArgumentError.new("Duplicate parameter #{param.name}") unless param_names.add?(param.name)
       end
       layer_names = Set(String).new
@@ -638,7 +728,12 @@ module Garnet::Animation
     end
   end
 
-  record FiredEvent, layer : String, state : String, name : String, payload : String?, time : Float64
+  record FiredEvent, layer : String, state : String, name : String, payload : String?, time : Float64,
+    data : JSON::Any? = nil, receiver : String? = nil, phase : String = "point" do
+    def self.from_event(layer : String, state : String, event : ClipEvent)
+      new(layer, state, event.name, event.payload, event.time, event.data, event.receiver, event.phase)
+    end
+  end
   record ClipSample, clip : String, time : Float64, weight : Float32, looping : Bool
 
   record LayerEvaluation,
@@ -651,18 +746,42 @@ module Garnet::Animation
     to_samples : Array(ClipSample),
     blend_alpha : Float32
 
+  record Decision, layer : String, index : Int32, from : String, to : String, reason : String do
+    def taken? : Bool
+      reason == "taken"
+    end
+  end
+
+  record TraceFrame, time : Float64, decisions : Array(Decision), poses : Array(LayerEvaluation),
+    parameters : ParameterSet, events : Array(FiredEvent)
+
   # Deterministic runtime evaluator for an `AnimationGraph`.
   class GraphEvaluator
     private class LayerRuntime
+      property? entered = false
       property current : String
       property elapsed : Float64 = 0.0
       property outgoing : String? = nil
       property outgoing_elapsed : Float64 = 0.0
+      property fade_rule : Transition?
       property fade_elapsed : Float64 = 0.0
       property fade_duration : Float64 = 0.0
 
       def initialize(@current : String)
       end
+    end
+
+    getter history = [] of TraceFrame
+    @smooth = {} of String => ParameterDef
+    @targets = {} of String => Float64
+    @capacity = 0
+    @clock = 0.0
+    @decisions = [] of Decision
+
+    def record(capacity : Int32) : Nil
+      raise ArgumentError.new("Invalid trace capacity") if capacity < 0
+      @capacity = capacity
+      @history.clear
     end
 
     getter graph : AnimationGraph
@@ -671,8 +790,10 @@ module Garnet::Animation
     @runtimes : Hash(String, LayerRuntime)
 
     def initialize(@graph : AnimationGraph, clip_durations : Hash(String, Float64) = {} of String => Float64,
-                   *, @clips : Hash(String, PropertyClip) = {} of String => PropertyClip)
+                   *, overrides : Hash(String, String) = {} of String => String, @clips : Hash(String, PropertyClip) = {} of String => PropertyClip)
+      @overrides = overrides.dup
       @parameters = ParameterSet.new(@graph.parameters)
+      @graph.parameters.each { |param| @smooth[param.name] = param if param.half_life > 0 }
       @clip_durations = clip_durations.dup
       @clips.each { |name, clip| @clip_durations[name] = clip.duration }
       @runtimes = {} of String => LayerRuntime
@@ -680,7 +801,21 @@ module Garnet::Animation
     end
 
     def set_float(name : String, value : Float64) : Nil
-      @parameters.set_float(name, value)
+      if @smooth.has_key?(name)
+        @targets[name] = value
+      else
+        @parameters.set_float(name, value)
+      end
+    end
+
+    private def smooth_inputs(dt : Float64)
+      @targets.each do |name, target|
+        param = @smooth[name]
+        current = @parameters.float(name)
+        delta = ParameterSet.distance(target - current, param.period)
+        value = current + delta * (1.0 - 0.5 ** (dt / param.half_life))
+        @parameters.set_float(name, param.period > 0 ? value % param.period : value)
+      end
     end
 
     def set_bool(name : String, value : Bool) : Nil
@@ -725,11 +860,24 @@ module Garnet::Animation
     def advance(delta : Time::Span) : Array(FiredEvent)
       raise ArgumentError.new("Animation delta cannot be negative") if delta < Time::Span.zero
       dt = delta.total_seconds
+      smooth_inputs(dt) unless @targets.empty?
+      @clock += dt
+      snapshot = @parameters.snapshot if @capacity > 0
       fired = [] of FiredEvent
       @graph.layers.each do |layer|
         advance_layer(layer, @runtimes[layer.name], dt, fired)
       end
+      if snapshot
+        @history.shift if @history.size >= @capacity
+        @history << TraceFrame.new(@clock, @decisions, evaluate, snapshot, fired.dup)
+        @decisions = [] of Decision
+      end
       fired
+    end
+
+    private def destination_start(rule : Transition, phase : Float64, dest : StateNode) : Float64
+      fraction = rule.sync_phase ? (phase + rule.offset) % 1.0 : rule.offset
+      fraction * state_duration(dest)
     end
 
     # Evaluate a transition in isolation without consuming triggers or changing runtime state.
@@ -742,7 +890,7 @@ module Garnet::Animation
       start = transition.has_exit_time ? transition.exit_time * state_duration(source) : 0.0
       LayerEvaluation.new(layer_name, dest.name, layer.weight, layer.additive?, layer.mask,
         sample_state(source, start + seconds * effective_speed(source)),
-        sample_state(dest, seconds * effective_speed(dest)), amount.to_f32)
+        sample_state(dest, destination_start(transition, transition.has_exit_time ? transition.exit_time : 0.0, dest) + seconds * effective_speed(dest)), transition.amount(amount))
     end
 
     def normalized_time(layer_name : String) : Float64
@@ -760,6 +908,7 @@ module Garnet::Animation
         if out_name = rt.outgoing
           from_samples = sample_state(layer.state(out_name), rt.outgoing_elapsed)
           alpha = rt.fade_duration > 0.0 ? (rt.fade_elapsed / rt.fade_duration).clamp(0.0, 1.0).to_f32 : 1.0_f32
+          alpha = rt.fade_rule.try(&.amount(alpha.to_f64)) || alpha
           LayerEvaluation.new(layer.name, rt.current, layer.weight, layer.additive?, layer.mask, from_samples, to_samples, alpha)
         else
           LayerEvaluation.new(layer.name, rt.current, layer.weight, layer.additive?, layer.mask, nil, to_samples, 1.0_f32)
@@ -769,6 +918,10 @@ module Garnet::Animation
 
     private def advance_layer(layer : GraphLayer, rt : LayerRuntime, dt : Float64, fired : Array(FiredEvent)) : Nil
       state = layer.state(rt.current)
+      unless rt.entered?
+        state.on_enter.try { |cue| fired << FiredEvent.new(layer.name, state.name, cue, nil, rt.elapsed, phase: "enter") }
+        rt.entered = true
+      end
       prev_time = rt.elapsed
       speed = effective_speed(state)
       rt.elapsed += dt * speed
@@ -779,23 +932,34 @@ module Garnet::Animation
         rt.fade_elapsed += dt
         if rt.fade_elapsed >= rt.fade_duration
           rt.outgoing = nil
+          rt.fade_rule = nil
           rt.fade_elapsed = 0.0
           rt.fade_duration = 0.0
         end
       end
 
-      try_transition(layer, rt, state)
+      try_transition(layer, rt, state, fired)
     end
 
-    private def try_transition(layer : GraphLayer, rt : LayerRuntime, state : StateNode) : Nil
+    private def block_reason(rt : LayerRuntime, transition : Transition, normalized : Float64) : String?
+      return "locked" if rt.fade_rule.try(&.interruptible) == false
+      return "exit time" if transition.has_exit_time && normalized < transition.exit_time
+      transition.conditions.find { |cond| !cond.satisfied?(@parameters) }.try(&.parameter)
+    end
+
+    private def try_transition(layer : GraphLayer, rt : LayerRuntime, state : StateNode, fired : Array(FiredEvent)) : Nil
       duration = state_duration(state)
       normalized = duration > 0.0 ? rt.elapsed / duration : 1.0
-      layer.transitions.each do |transition|
+      layer.transitions.each_with_index do |transition, index|
         next if transition.from && transition.from != rt.current
         next if transition.to == rt.current && transition.from.nil?
-        next if transition.has_exit_time && normalized < transition.exit_time
-        next unless transition.conditions.all?(&.satisfied?(@parameters))
-
+        reason = block_reason(rt, transition, normalized)
+        if @capacity > 0
+          detail = reason ? "blocked: #{reason}" : "taken"
+          @decisions << Decision.new(layer.name, index, rt.current, transition.to, detail)
+        end
+        next if reason
+        rt.fade_rule = transition.duration > 0 ? transition : nil
         transition.conditions.each { |cond| @parameters.consume_trigger(cond.parameter) if cond.op.trigger? }
         if transition.duration > 0.0
           rt.outgoing = rt.current
@@ -807,23 +971,34 @@ module Garnet::Animation
           rt.fade_duration = 0.0
           rt.fade_elapsed = 0.0
         end
-        rt.current = transition.to
-        rt.elapsed = 0.0
+        change_state(layer, rt, state, transition, normalized, fired)
         break
       end
+    end
+
+    private def change_state(layer, rt, state, transition, normalized, fired)
+      state.on_exit.try { |cue| fired << FiredEvent.new(layer.name, state.name, cue, nil, rt.elapsed, phase: "exit") }
+      rt.current = transition.to
+      dest = layer.state(rt.current)
+      rt.elapsed = destination_start(transition, normalized, dest)
+      dest.on_enter.try { |cue| fired << FiredEvent.new(layer.name, dest.name, cue, nil, rt.elapsed, phase: "enter") }
+    end
+
+    private def resolve_clip(id : String) : String
+      @overrides.fetch(id, id)
     end
 
     private def sample_state(state : StateNode, elapsed : Float64) : Array(ClipSample)
       weights = state.motion.evaluate(@parameters)
       weights.map do |entry|
-        dur = @clip_durations[entry.clip]? || 0.0
+        dur = @clip_durations[resolve_clip(entry.clip)]? || 0.0
         local_time = elapsed * time_scale(state, dur)
         sample_time = if dur > 0.0
                         state.motion.looping? ? (local_time % dur) : {local_time, dur}.min
                       else
                         elapsed
                       end
-        ClipSample.new(entry.clip, sample_time, entry.weight, state.motion.looping?)
+        ClipSample.new(resolve_clip(entry.clip), sample_time, entry.weight, state.motion.looping?)
       end
     end
 
@@ -834,18 +1009,18 @@ module Garnet::Animation
     end
 
     private def time_scale(state : StateNode, duration : Float64) : Float64
-      reference = state.motion.reference_clip.try { |id| @clip_durations[id]? }
+      reference = state.motion.reference_clip.try { |id| @clip_durations[resolve_clip(id)]? }
       reference && reference > 0.0 && duration > 0.0 ? duration / reference : 1.0
     end
 
     private def state_duration(state : StateNode) : Float64
-      if reference = state.motion.reference_clip.try { |id| @clip_durations[id]? }
+      if reference = state.motion.reference_clip.try { |id| @clip_durations[resolve_clip(id)]? }
         return reference
       end
       weights = state.motion.evaluate(@parameters)
       dominant = weights.max_by?(&.weight)
       return 1.0 unless dominant
-      @clip_durations[dominant.clip]? || 1.0
+      @clip_durations[resolve_clip(dominant.clip)]? || 1.0
     end
 
     private def collect_state_events(layer_name : String, state : StateNode, from : Float64, to : Float64,
@@ -853,13 +1028,13 @@ module Garnet::Animation
       return if to <= from
       # One event source per layer during a blend prevents duplicate footfalls.
       dominant = state.motion.evaluate(@parameters).max_by?(&.weight) || return
-      clip_events = @clips[dominant.clip]?.try(&.events)
+      clip_events = @clips[resolve_clip(dominant.clip)]?.try(&.events)
       events = clip_events && !clip_events.empty? ? (state.events | clip_events) : state.events
       return if events.empty?
-      dur = @clip_durations[dominant.clip]? || 1.0
+      dur = @clip_durations[resolve_clip(dominant.clip)]? || 1.0
       return if dur <= 0.0
-      markers = events.compact_map do |event|
-        event.time <= dur ? Marker.new(event.time.seconds, event) : nil
+      markers = events.select { |event| event.time + event.duration <= dur + PropertyClip::TIME_EPSILON }.flat_map(&.boundaries).map do |event|
+        Marker.new({event.time, dur}.min.seconds, event)
       end
       return if markers.empty?
       track = EventTrack(ClipEvent).new(markers)
@@ -867,7 +1042,7 @@ module Garnet::Animation
       factor = time_scale(state, dur)
       track.crossed((from * factor).seconds, (to * factor).seconds, duration: dur.seconds, mode: mode).each do |marker|
         event = marker.value
-        fired << FiredEvent.new(layer_name, state.name, event.name, event.payload, event.time)
+        fired << FiredEvent.from_event(layer_name, state.name, event)
       end
     end
   end

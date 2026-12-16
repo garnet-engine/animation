@@ -1,3 +1,4 @@
+require "./sprite_sequence"
 require "json"
 require "./ease"
 require "./event_track"
@@ -328,13 +329,27 @@ module Garnet::Animation
 
   # One named event marker inside a `PropertyClip` or animation graph state.
   # Events fire when playback crosses them (`PropertyClip#crossed_events`).
-  record ClipEvent, time : Float64, name : String, payload : String? = nil do
+  record ClipEvent, time : Float64, name : String, payload : String? = nil,
+    data : JSON::Any? = nil, duration : Float64 = 0.0, receiver : String? = nil, phase : String = "point" do
+    def validate
+      raise ArgumentError.new("Invalid event time") unless time.finite? && time >= 0 && duration.finite? && duration >= 0
+      raise ArgumentError.new("Invalid event name") if name.strip.empty? || receiver.try(&.strip.empty?)
+    end
+
+    def boundaries : Array(ClipEvent)
+      return [self] if duration.zero?
+      [copy_with(phase: "begin"), copy_with(time: time + duration, phase: "end")]
+    end
+
     def to_json_any : JSON::Any
       fields = {
         "time" => JSON::Any.new(time),
         "name" => JSON::Any.new(name),
       }
-      payload.try { |data| fields["payload"] = JSON::Any.new(data) }
+      payload.try { |value| fields["payload"] = JSON::Any.new(value) }
+      data.try { |value| fields["data"] = value }
+      receiver.try { |value| fields["receiver"] = JSON::Any.new(value) }
+      fields["duration"] = JSON::Any.new(duration) unless duration.zero?
       JSON::Any.new(fields)
     end
 
@@ -345,7 +360,9 @@ module Garnet::Animation
       name = obj["name"]?.try(&.as_s?) || raise ArgumentError.new("ClipEvent requires name")
       raise ArgumentError.new("ClipEvent time must be >= 0") if time < 0.0
       raise ArgumentError.new("ClipEvent name cannot be empty") if name.strip.empty?
-      new(time, name, obj["payload"]?.try(&.as_s?))
+      duration = obj["duration"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f64) || raise ArgumentError.new("Invalid event duration") } || 0.0
+      receiver = obj["receiver"]?.try { |v| v.as_s? || raise ArgumentError.new("Invalid event receiver") }
+      new(time, name, obj["payload"]?.try(&.as_s?), obj["data"]?, duration, receiver).tap(&.validate)
     end
   end
 
@@ -369,17 +386,34 @@ module Garnet::Animation
   end
 
   # A one-way dependency between tracks. Resolve the order once at edit/load time.
-  record PropertyLink, source : String, target : String, scale : Float64 = 1.0, offset : Float64 = 0.0 do
+  record PropertyLink, source : String, target : String, scale : Float64 = 1.0, offset : Float64 = 0.0,
+    channel : Int32? = nil, response : Curve? = nil, minimum : Float64? = nil, maximum : Float64? = nil do
+    def apply(input : Array(Float64)) : Array(Float64)
+      values = channel.try { |i| [input[i]] } || input
+      values.map do |v|
+        value = (response.try(&.sample(v)) || v) * scale + offset
+        value.clamp(minimum || -Float64::INFINITY, maximum || Float64::INFINITY)
+      end
+    end
+
     def to_json_any : JSON::Any
-      JSON::Any.new({"source" => JSON::Any.new(source), "target" => JSON::Any.new(target),
-                     "scale" => JSON::Any.new(scale), "offset" => JSON::Any.new(offset)})
+      fields = {"source" => JSON::Any.new(source), "target" => JSON::Any.new(target),
+                "scale" => JSON::Any.new(scale), "offset" => JSON::Any.new(offset)}
+      channel.try { |i| fields["channel"] = JSON::Any.new(i.to_i64) }
+      response.try { |curve| fields["response"] = curve.to_json_any }
+      minimum.try { |v| fields["minimum"] = JSON::Any.new(v) }
+      maximum.try { |v| fields["maximum"] = JSON::Any.new(v) }
+      JSON::Any.new(fields)
     end
 
     def self.from_json_any(node : JSON::Any) : self
       obj = node.as_h? || raise ArgumentError.new("Expected property link")
       source = obj["source"]?.try(&.as_s?) || raise ArgumentError.new("Link needs a source")
       target = obj["target"]?.try(&.as_s?) || raise ArgumentError.new("Link needs a target")
-      new(source, target, number(obj["scale"]?, 1.0), number(obj["offset"]?, 0.0))
+      new(source, target, number(obj["scale"]?, 1.0), number(obj["offset"]?, 0.0),
+        obj["channel"]?.try { |v| v.as_i? || raise ArgumentError.new("Expected channel index") },
+        obj["response"]?.try { |v| Curve.from_json_any(v) },
+        obj["minimum"]?.try { |v| number(v, 0.0) }, obj["maximum"]?.try { |v| number(v, 0.0) })
     end
 
     private def self.number(value : JSON::Any?, fallback : Float64) : Float64
@@ -387,9 +421,17 @@ module Garnet::Animation
       value.as_f? || value.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected a number")
     end
 
+    def output_size(size : Int32) : Int32
+      lo, hi = minimum, maximum
+      raise ArgumentError.new("Invalid link bounds") if (lo && !lo.finite?) || (hi && !hi.finite?) || (lo && hi && lo > hi)
+      index = channel || return size
+      raise ArgumentError.new("Invalid channel for #{source}") unless 0 <= index < size
+      1
+    end
+
     def self.ordered(tracks : Array(PropertyTrack), links : Enumerable(self)) : Array(self)
       pending = links.to_a.dup
-      resolved = tracks.reject(&.held?).map(&.path).to_set
+      resolved = tracks.reject(&.held?).to_h { |track| {track.path, track.arity} }
       writers = tracks.map(&.path).to_set
       pending.each do |link|
         raise ArgumentError.new("Invalid link target or multiplier") if link.target.strip.empty? || !link.scale.finite? || !link.offset.finite?
@@ -397,9 +439,9 @@ module Garnet::Animation
       end
       ordered = [] of PropertyLink
       until pending.empty?
-        ready, pending = pending.partition { |link| resolved.includes?(link.source) }
+        ready, pending = pending.partition { |link| resolved.has_key?(link.source) }
         raise ArgumentError.new("Cycle or missing numeric driver: #{pending.first.source}") if ready.empty?
-        ready.each { |link| resolved << link.target }
+        ready.each { |link| resolved[link.target] = link.output_size(resolved[link.source]) }
         ordered.concat(ready)
       end
       ordered
@@ -419,6 +461,7 @@ module Garnet::Animation
     getter tracks : Array(PropertyTrack)
     getter events : Array(ClipEvent)
     getter markers : Array(ClipMarker)
+    getter sprite : SpriteSequence?
     getter links : Array(PropertyLink)
     getter frame_rate : Float64
     getter held_tracks : Array(PropertyTrack)
@@ -427,7 +470,8 @@ module Garnet::Animation
                    tracks : Enumerable(PropertyTrack) = [] of PropertyTrack,
                    events : Enumerable(ClipEvent) = [] of ClipEvent,
                    markers : Enumerable(ClipMarker) = [] of ClipMarker,
-                   links : Enumerable(PropertyLink) = [] of PropertyLink, @frame_rate : Float64 = 30.0)
+                   links : Enumerable(PropertyLink) = [] of PropertyLink, @frame_rate : Float64 = 30.0, @sprite : SpriteSequence? = nil)
+      @sprite.try(&.validate)
       raise ArgumentError.new("Frame rate must be within 1..1000") unless 1.0 <= @frame_rate <= 1000.0
       raise ArgumentError.new("Clip name cannot be empty") if @name.strip.empty?
       raise ArgumentError.new("Clip duration must be > 0") unless @duration.finite? && @duration > 0.0
@@ -441,7 +485,8 @@ module Garnet::Animation
         raise ArgumentError.new("Duplicate track path #{track.path}") unless seen.add?(track.path)
       end
       @events.each do |event|
-        raise ArgumentError.new("Event #{event.name} time #{event.time} exceeds duration #{@duration}") if event.time > @duration
+        event.validate
+        raise ArgumentError.new("Event #{event.name} time #{event.time} exceeds duration #{@duration}") if event.time + event.duration > @duration + TIME_EPSILON
       end
       names = Set(String).new
       @markers.each do |marker|
@@ -454,8 +499,8 @@ module Garnet::Animation
     def with(*, name : String = @name, duration : Float64 = @duration, looping : Bool = @looping,
              tracks : Enumerable(PropertyTrack) = @tracks, events : Enumerable(ClipEvent) = @events,
              markers : Enumerable(ClipMarker) = @markers, links : Enumerable(PropertyLink) = @links,
-             frame_rate : Float64 = @frame_rate) : PropertyClip
-      PropertyClip.new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers, links: links, frame_rate: frame_rate)
+             frame_rate : Float64 = @frame_rate, sprite : SpriteSequence? = @sprite) : PropertyClip
+      PropertyClip.new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers, links: links, frame_rate: frame_rate, sprite: sprite)
     end
 
     def track?(path : String) : PropertyTrack?
@@ -467,13 +512,23 @@ module Garnet::Animation
       @markers.find(&.name.==(name)).try(&.time)
     end
 
+    def sprite_pose(time : Float64, direction : String = "down", *, wrap : Bool = @looping) : SpritePose?
+      @sprite.try(&.pose(wrap ? wrap_time(time) : time.clamp(0.0, @duration), direction))
+    end
+
     # Samples every track at *time* seconds (wrapping if `#looping?`).
-    def sample(time : Float64, *, wrap : Bool = @looping) : Hash(String, Array(Float64))
+    def sample(time : Float64, *, wrap : Bool = @looping, overrides : Hash(String, Array(Float64))? = nil) : Hash(String, Array(Float64))
       t = wrap ? wrap_time(time) : time.clamp(0.0, @duration)
       result = {} of String => Array(Float64)
       @tracks.each { |track| result[track.path] = track.sample(t) unless track.held? }
+      overrides.try &.each do |path, values|
+        if source = result[path]?
+          raise ArgumentError.new("Wrong override size for #{path}") unless source.size == values.size
+        end
+        result[path] = values
+      end
       @links.each do |link|
-        result[link.target] = result[link.source].map { |v| v * link.scale + link.offset }
+        result[link.target] = link.apply(result[link.source])
       end
       result
     end
@@ -486,7 +541,7 @@ module Garnet::Animation
     # Events crossed in the unwrapped playhead interval `(from, to]`.
     def crossed_events(from : Float64, to : Float64) : Array(ClipEvent)
       return [] of ClipEvent if @events.empty? || to <= from
-      markers = @events.map { |event| Marker.new(event.time.seconds, event) }
+      markers = @events.flat_map(&.boundaries).map { |event| Marker.new({event.time, @duration}.min.seconds, event) }
       track = EventTrack(ClipEvent).new(markers)
       mode = @looping ? PlaybackMode::Loop : PlaybackMode::Once
       track.crossed(from.seconds, to.seconds, duration: @duration.seconds, mode: mode).map(&.value)
@@ -501,6 +556,7 @@ module Garnet::Animation
         "tracks"   => JSON::Any.new(@tracks.map(&.to_json_any)),
         "events"   => JSON::Any.new(@events.map(&.to_json_any)),
       }
+      @sprite.try { |sheet| fields["sprite"] = JSON.parse(sheet.to_json) }
       fields["links"] = JSON::Any.new(@links.map(&.to_json_any)) unless @links.empty?
       fields["frame_rate"] = JSON::Any.new(@frame_rate) unless @frame_rate == 30.0
       fields["markers"] = JSON::Any.new(@markers.map(&.to_json_any)) unless @markers.empty?
@@ -523,8 +579,9 @@ module Garnet::Animation
       tracks = (obj["tracks"]?.try(&.as_a?) || [] of JSON::Any).map { |item| PropertyTrack.from_json_any(item) }
       events = (obj["events"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipEvent.from_json_any(item) }
       markers = (obj["markers"]?.try(&.as_a?) || [] of JSON::Any).map { |item| ClipMarker.from_json_any(item) }
+      sprite = obj["sprite"]?.try { |v| SpriteSequence.from_json(v.to_json) }
       links, frame_rate = authoring_options(obj)
-      new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers, links: links, frame_rate: frame_rate)
+      new(name, duration, looping: looping, tracks: tracks, events: events, markers: markers, links: links, frame_rate: frame_rate, sprite: sprite)
     end
 
     private def self.authoring_options(obj : Hash(String, JSON::Any)) : Tuple(Array(PropertyLink), Float64)

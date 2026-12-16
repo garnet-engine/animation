@@ -173,3 +173,35 @@ Blend motions default to continuous weights. Set `blend_mode` to `discrete`
 to select the strongest sample at elapsed time or `synchronized` to keep
 the same cycle fraction across clips with different lengths, using the
 first sample as the cycle duration.
+
+### Sprite clips and shared controls
+
+Use `SpriteSequence.grid(texture, width, height, cell_width, cell_height, fps)`
+to slice a regular sheet into columns. Replace frames to adjust durations,
+column order, pivot, named anchor points or named hit rectangles. Coordinates
+are fractions of a cell measured from its top left. Direction names select a row
+and optional horizontal reflection. Pass the sequence as `sprite:` to
+`PropertyClip` and call `sprite_pose(time, direction)` for the reflected pose.
+The clip controls looping and holds the last cell when its timeline is longer.
+
+Numeric links optionally extract a zero-based channel, sample a response
+curve, multiply, add and clamp, in that order. A path such as `$wind` can
+serve as an independent driver. Pass transient source values to
+`sample(time, overrides: ...)` to audition edits through the same link graph.
+
+### Controllers and diagnostics
+
+A float parameter's `half_life` sets smoothing in seconds via
+`GraphEvaluator#set_float`. A positive `period` wraps directional blend
+axes and makes smoothing take the shortest path. Zero disables each option.
+Transitions support a fractional destination `offset`, `sync_phase`,
+`easing` and `interruptible`. Supply `overrides: {"walk" => "walk_heavy"}`
+to the evaluator to replace a motion slot for one actor, including its events
+and duration. `GraphLayer#unreachable` reports structurally disconnected states.
+
+Clip events accept JSON `data`, a `receiver` label, and a duration in seconds.
+Playback reports point cues or begin/end boundaries crossed in (from, to].
+State `on_enter` and `on_exit` cue names emit enter and exit phases.
+For inspection, `record(120)` retains the last 120 updates in `history`
+with pre-consumption parameters, route decisions, events and sampled poses.
+Recording is off by default. `record(0)` clears and disables it.
