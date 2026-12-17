@@ -529,9 +529,10 @@ module Garnet::Animation
     conditions : Array(Condition) = [] of Condition,
     has_exit_time : Bool = false,
     exit_time : Float64 = 0.9,
-    offset : Float64 = 0.0, easing : String = "linear", interruptible : Bool = true, sync_phase : Bool = false do
+    offset : Float64 = 0.0, easing : String = "linear", interruptible : Bool = true, sync_phase : Bool = false, sync_marker : String? = nil do
     def validate
       raise ArgumentError.new("Invalid transition timing") unless duration.finite? && duration >= 0 && exit_time.finite? && exit_time >= 0 && 0 <= offset <= 1
+      raise ArgumentError.new("Empty synchronization marker") if sync_marker.try(&.strip.empty?)
       ease
     end
 
@@ -554,6 +555,7 @@ module Garnet::Animation
       fields["offset"] = JSON::Any.new(offset) unless offset.zero?
       fields["easing"] = JSON::Any.new(easing) unless easing == "linear"
       fields["interruptible"] = JSON::Any.new(false) unless interruptible
+      sync_marker.try { |name| fields["sync_marker"] = JSON::Any.new(name) }
       fields["sync_phase"] = JSON::Any.new(true) if sync_phase
       from.try { |src| fields["from"] = JSON::Any.new(src) }
       JSON::Any.new(fields)
@@ -575,7 +577,7 @@ module Garnet::Animation
       offset = obj["offset"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected numeric offset") } || 0.0
       new(from, to, duration, conditions, has_exit, exit_time, offset,
         obj["easing"]?.try(&.as_s) || "linear", obj["interruptible"]?.try(&.as_bool) != false,
-        obj["sync_phase"]?.try(&.as_bool) || false).tap(&.validate)
+        obj["sync_phase"]?.try(&.as_bool) || false, obj["sync_marker"]?.try(&.as_s)).tap(&.validate)
     rescue TypeCastError
       raise ArgumentError.new("Invalid transition options")
     end
@@ -752,8 +754,10 @@ module Garnet::Animation
     end
   end
 
+  record LayerClock, elapsed : Float64, normalized : Float64, outgoing : String?, progress : Float64?
+
   record TraceFrame, time : Float64, decisions : Array(Decision), poses : Array(LayerEvaluation),
-    parameters : ParameterSet, events : Array(FiredEvent)
+    parameters : ParameterSet, events : Array(FiredEvent), clocks : Hash(String, LayerClock), advance_ns : Int64
 
   # Deterministic runtime evaluator for an `AnimationGraph`.
   class GraphEvaluator
@@ -859,6 +863,7 @@ module Garnet::Animation
     # crossed state events in deterministic order.
     def advance(delta : Time::Span) : Array(FiredEvent)
       raise ArgumentError.new("Animation delta cannot be negative") if delta < Time::Span.zero
+      started = Time.instant if @capacity > 0
       dt = delta.total_seconds
       smooth_inputs(dt) unless @targets.empty?
       @clock += dt
@@ -867,16 +872,33 @@ module Garnet::Animation
       @graph.layers.each do |layer|
         advance_layer(layer, @runtimes[layer.name], dt, fired)
       end
-      if snapshot
+      if snapshot && started
+        elapsed = (Time.instant - started).total_nanoseconds.to_i64
+        clocks = @graph.layers.to_h do |layer|
+          name = layer.name
+          {name, LayerClock.new(state_time(name), normalized_time(name), outgoing_state(name), transition_progress(name))}
+        end
         @history.shift if @history.size >= @capacity
-        @history << TraceFrame.new(@clock, @decisions, evaluate, snapshot, fired.dup)
+        @history << TraceFrame.new(@clock, @decisions, evaluate, snapshot, fired.dup, clocks, elapsed)
         @decisions = [] of Decision
       end
       fired
     end
 
-    private def destination_start(rule : Transition, phase : Float64, dest : StateNode) : Float64
-      fraction = rule.sync_phase ? (phase + rule.offset) % 1.0 : rule.offset
+    private def marker_phase(state : StateNode, name : String) : Float64?
+      id = state.motion.clip || state.motion.reference_clip || return
+      clip = @clips[resolve_clip(id)]? || return
+      return unless clip.duration > 0
+      clip.marker_time(name).try { |time| time / clip.duration }
+    end
+
+    private def destination_start(rule : Transition, phase : Float64, source : StateNode, dest : StateNode) : Float64
+      if marker = rule.sync_marker
+        from = marker_phase(source, marker)
+        to = marker_phase(dest, marker)
+        phase += to - from if to && from
+      end
+      fraction = rule.sync_phase || rule.sync_marker ? (phase + rule.offset) % 1.0 : rule.offset
       fraction * state_duration(dest)
     end
 
@@ -890,7 +912,7 @@ module Garnet::Animation
       start = transition.has_exit_time ? transition.exit_time * state_duration(source) : 0.0
       LayerEvaluation.new(layer_name, dest.name, layer.weight, layer.additive?, layer.mask,
         sample_state(source, start + seconds * effective_speed(source)),
-        sample_state(dest, destination_start(transition, transition.has_exit_time ? transition.exit_time : 0.0, dest) + seconds * effective_speed(dest)), transition.amount(amount))
+        sample_state(dest, destination_start(transition, transition.has_exit_time ? transition.exit_time : 0.0, source, dest) + seconds * effective_speed(dest)), transition.amount(amount))
     end
 
     def normalized_time(layer_name : String) : Float64
@@ -980,7 +1002,7 @@ module Garnet::Animation
       state.on_exit.try { |cue| fired << FiredEvent.new(layer.name, state.name, cue, nil, rt.elapsed, phase: "exit") }
       rt.current = transition.to
       dest = layer.state(rt.current)
-      rt.elapsed = destination_start(transition, normalized, dest)
+      rt.elapsed = destination_start(transition, normalized, state, dest)
       dest.on_enter.try { |cue| fired << FiredEvent.new(layer.name, dest.name, cue, nil, rt.elapsed, phase: "enter") }
     end
 

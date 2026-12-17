@@ -98,3 +98,24 @@ describe A::ParameterDef do
     eval.evaluate.first.to_samples.map(&.weight).should eq([0.5_f32, 0.5_f32])
   end
 end
+
+describe A::GraphEvaluator do
+  it "aligns contacts across unequal overridden clips in playback and audition and freezes trace clocks" do
+    rule = A::Transition.new("walk", "run", 1.0, has_exit_time: true, exit_time: 0.25, sync_marker: "foot")
+    layer = A::GraphLayer.new("base", "walk", %w[walk run].map { |id| A::StateNode.new(id, A::StateMotion.clip(id)) }, [rule])
+    graph = A::AnimationGraph.from_json(A::AnimationGraph.new([] of A::ParameterDef, [layer]).to_json)
+    clips = {"walk" => A::PropertyClip.new("walk", 2.0, markers: [A::ClipMarker.new(0.5, "foot")]),
+             "fast" => A::PropertyClip.new("fast", 1.0, markers: [A::ClipMarker.new(0.75, "foot")])}
+    player = A::GraphEvaluator.new(graph, clips: clips, overrides: {"run" => "fast"})
+    player.record(3)
+    player.audition("base", graph.layers.first.transitions.first, 0.0).to_samples.first.time.should eq(0.75)
+    player.advance(0.5.seconds)
+    player.advance(1.second)
+    clock = player.history.first.clocks["base"]
+    clock.elapsed.should eq(0.75)
+    clock.normalized.should eq(0.75)
+    clock.outgoing.should eq("walk")
+    clock.progress.should eq(0.0)
+    player.history.first.advance_ns.should be >= 0
+  end
+end

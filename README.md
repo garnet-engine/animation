@@ -205,3 +205,9 @@ State `on_enter` and `on_exit` cue names emit enter and exit phases.
 For inspection, `record(120)` retains the last 120 updates in `history`
 with pre-consumption parameters, route decisions, events and sampled poses.
 Recording is off by default. `record(0)` clears and disables it.
+
+Set a transition's `sync_marker` to a shared contact name. Playback and audition
+align the reference clips by normalized distance from that contact, then add
+the transition offset. Missing contacts fall back to normalized phase sync.
+Recorded frames include per-layer clocks, outgoing states, fade progress and
+`advance_ns` (update time excluding pose evaluation and history storage).
