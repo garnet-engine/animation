@@ -9,3 +9,6 @@ dependencies:
     github: garnet-engine/reflect
     branch: main
 
+  garnet-expression:
+    github: garnet-engine/expression
+    branch: main

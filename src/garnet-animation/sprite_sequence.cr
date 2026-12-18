@@ -7,13 +7,24 @@ module Garnet::Animation
   record SpriteFrame, column : Int32, duration : Float64,
     pivot : SpritePoint = {0.5, 1.0},
     anchors : Hash(String, SpritePoint) = {} of String => SpritePoint,
-    hitboxes : Hash(String, SpriteRect) = {} of String => SpriteRect do
+    hitboxes : Hash(String, SpriteRect) = {} of String => SpriteRect,
+    region : SpriteRect? = nil do
     include JSON::Serializable
+
+    private def validate_region
+      if rect = region
+        x, y, w, h = rect
+        unless x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1.0000001 && y + h <= 1.0000001
+          raise ArgumentError.new("Invalid sprite region")
+        end
+      end
+    end
 
     def validate(columns : Int32)
       raise ArgumentError.new("Invalid sprite column") unless 0 <= column < columns
       raise ArgumentError.new("Invalid frame duration") unless duration.finite? && duration > 0
       raise ArgumentError.new("Invalid pivot") unless pivot.all?(&.finite?)
+      validate_region
       anchors.each do |name, point|
         raise ArgumentError.new("Invalid anchor") if name.strip.empty? || !point.all?(&.finite?)
       end
@@ -58,6 +69,52 @@ module Garnet::Animation
 
     def initialize(@texture, @columns, @rows, @frames, @directions = {} of String => SpriteDirection)
       validate
+    end
+
+    # Slice transparent gutters in reading order. Keep connected details within
+    # a cell together and leave the source texture untouched.
+    def self.slice(texture : String, width : Int32, height : Int32, pixels, fps : Float64, stride : Int32 = width * 4, threshold : UInt8 = 0_u8) : self
+      raise ArgumentError.new("Invalid RGBA sheet") unless width > 0 && height > 0 && stride >= width.to_i64 * 4 && pixels.size >= height.to_i64 * stride
+      raise ArgumentError.new("Invalid FPS") unless fps.finite? && fps > 0
+      rows = Array.new(height) { |y| width.times.any? { |x| pixels[y * stride + x * 4 + 3] > threshold } }
+      frames = [] of SpriteFrame
+      runs(rows) do |top, bottom|
+        columns = Array(Bool).new(width) { |x| (top...bottom).any? { |y| pixels[y * stride + x * 4 + 3] > threshold } }
+        runs(columns) do |left, right|
+          bounds = {left / width, top / height, (right - left) / width, (bottom - top) / height}
+          frames << SpriteFrame.new(0, 1.0 / fps, region: bounds)
+        end
+      end
+      raise ArgumentError.new("No visible frames") if frames.empty?
+      new(texture, 1, 1, frames)
+    end
+
+    private def self.runs(occupied, &)
+      start = nil
+      occupied.each_with_index do |visible, index|
+        if visible
+          start ||= index
+        elsif first = start
+          yield first, index
+          start = nil
+        end
+      end
+      start.try { |first| yield first, occupied.size }
+    end
+
+    def propagate(index : Int32, field : String, range : Range(Int32, Int32) = 0...frames.size) : self
+      source = frames[index]
+      updated = frames.dup
+      range.each do |dest|
+        frame = frames[dest]
+        updated[dest] = case field
+                        when "pivot"    then frame.copy_with(pivot: source.pivot)
+                        when "anchors"  then frame.copy_with(anchors: frame.anchors.merge(source.anchors))
+                        when "hitboxes" then frame.copy_with(hitboxes: frame.hitboxes.merge(source.hitboxes))
+                        else                 raise ArgumentError.new("Unknown sprite field")
+                        end
+      end
+      SpriteSequence.new(texture, columns, rows, updated, directions.dup)
     end
 
     def self.grid(texture : String, width : Int32, height : Int32, cell_width : Int32, cell_height : Int32, fps : Float64) : self

@@ -1,3 +1,4 @@
+require "garnet-expression"
 require "./sprite_sequence"
 require "json"
 require "./ease"
@@ -387,7 +388,39 @@ module Garnet::Animation
 
   # A one-way dependency between tracks. Resolve the order once at edit/load time.
   record PropertyLink, source : String, target : String, scale : Float64 = 1.0, offset : Float64 = 0.0,
-    channel : Int32? = nil, response : Curve? = nil, minimum : Float64? = nil, maximum : Float64? = nil do
+    channel : Int32? = nil, response : Curve? = nil, minimum : Float64? = nil, maximum : Float64? = nil,
+    formula : String? = nil, inputs : Hash(String, String) = {} of String => String do
+    def compile : Expression::Program?
+      code = formula
+      raise ArgumentError.new("Named inputs require a formula") if !code && !inputs.empty?
+      return unless code
+      schema = Expression::Schema.new
+      schema.variable("v", "Float")
+      inputs.each_key do |name|
+        raise ArgumentError.new("Invalid input #{name}") if name == "v" || !name.matches?(/\A[a-zA-Z_][a-zA-Z0-9_]*\z/)
+        schema.variable(name, "Float")
+      end
+      Expression.compile(code, schema, expected: Expression::Type::FLOAT)
+    rescue ex : Expression::Error
+      raise ArgumentError.new("Formula for #{target}: #{ex.message}")
+    end
+
+    def evaluate(values : Hash(String, Array(Float64)), program : Expression::Program?) : Array(Float64)
+      input = values[source]
+      return apply(input) unless program
+      env = Expression::HashEnvironment.new
+      inputs.each { |name, path| env[name] = values[path].first }
+      mapped = (channel.try { |index| [input[index]] } || input).map do |number|
+        env["v"] = number
+        value = program.float(env)
+        raise ArgumentError.new("Non-finite driver #{target}") unless value.finite?
+        value
+      end
+      copy_with(channel: nil).apply(mapped)
+    rescue ex : Expression::Error | DivisionByZeroError | OverflowError
+      raise ArgumentError.new("Formula for #{target}: #{ex.message}")
+    end
+
     def apply(input : Array(Float64)) : Array(Float64)
       values = channel.try { |i| [input[i]] } || input
       values.map do |v|
@@ -399,6 +432,8 @@ module Garnet::Animation
     def to_json_any : JSON::Any
       fields = {"source" => JSON::Any.new(source), "target" => JSON::Any.new(target),
                 "scale" => JSON::Any.new(scale), "offset" => JSON::Any.new(offset)}
+      formula.try { |code| fields["formula"] = JSON::Any.new(code) }
+      fields["inputs"] = JSON::Any.new(inputs.transform_values { |path| JSON::Any.new(path) }) unless inputs.empty?
       channel.try { |i| fields["channel"] = JSON::Any.new(i.to_i64) }
       response.try { |curve| fields["response"] = curve.to_json_any }
       minimum.try { |v| fields["minimum"] = JSON::Any.new(v) }
@@ -413,7 +448,10 @@ module Garnet::Animation
       new(source, target, number(obj["scale"]?, 1.0), number(obj["offset"]?, 0.0),
         obj["channel"]?.try { |v| v.as_i? || raise ArgumentError.new("Expected channel index") },
         obj["response"]?.try { |v| Curve.from_json_any(v) },
-        obj["minimum"]?.try { |v| number(v, 0.0) }, obj["maximum"]?.try { |v| number(v, 0.0) })
+        obj["minimum"]?.try { |v| number(v, 0.0) }, obj["maximum"]?.try { |v| number(v, 0.0) },
+        obj["formula"]?.try(&.as_s), obj["inputs"]?.try(&.as_h.transform_values(&.as_s)) || {} of String => String)
+    rescue TypeCastError
+      raise ArgumentError.new("Invalid formula or input bindings")
     end
 
     private def self.number(value : JSON::Any?, fallback : Float64) : Float64
@@ -439,9 +477,12 @@ module Garnet::Animation
       end
       ordered = [] of PropertyLink
       until pending.empty?
-        ready, pending = pending.partition { |link| resolved.has_key?(link.source) }
+        ready, pending = pending.partition { |link| resolved.has_key?(link.source) && link.inputs.each_value.all? { |path| resolved.has_key?(path) } }
         raise ArgumentError.new("Cycle or missing numeric driver: #{pending.first.source}") if ready.empty?
-        ready.each { |link| resolved[link.target] = link.output_size(resolved[link.source]) }
+        ready.each do |link|
+          link.inputs.each_value { |path| raise ArgumentError.new("Expected scalar input #{path}") unless resolved[path] == 1 }
+          resolved[link.target] = link.output_size(resolved[link.source])
+        end
         ordered.concat(ready)
       end
       ordered
@@ -463,6 +504,7 @@ module Garnet::Animation
     getter markers : Array(ClipMarker)
     getter sprite : SpriteSequence?
     getter links : Array(PropertyLink)
+    @formulas : Array(Expression::Program?)
     getter frame_rate : Float64
     getter held_tracks : Array(PropertyTrack)
 
@@ -478,6 +520,7 @@ module Garnet::Animation
       @tracks = tracks.to_a
       @held_tracks = @tracks.select(&.held?)
       @links = PropertyLink.ordered(@tracks, links)
+      @formulas = @links.map(&.compile)
       @events = events.to_a.sort_by(&.time)
       @markers = markers.to_a.sort_by(&.time)
       seen = Set(String).new
@@ -517,7 +560,7 @@ module Garnet::Animation
     end
 
     # Samples every track at *time* seconds (wrapping if `#looping?`).
-    def sample(time : Float64, *, wrap : Bool = @looping, overrides : Hash(String, Array(Float64))? = nil) : Hash(String, Array(Float64))
+    def sample(time : Float64, *, wrap : Bool = @looping, overrides : Hash(String, Array(Float64))? = nil, diagnostics : Set(String)? = nil) : Hash(String, Array(Float64))
       t = wrap ? wrap_time(time) : time.clamp(0.0, @duration)
       result = {} of String => Array(Float64)
       @tracks.each { |track| result[track.path] = track.sample(t) unless track.held? }
@@ -527,8 +570,12 @@ module Garnet::Animation
         end
         result[path] = values
       end
-      @links.each do |link|
-        result[link.target] = link.apply(result[link.source])
+      @links.each_with_index do |link, index|
+        next unless result.has_key?(link.source) && link.inputs.each_value.all? { |path| result.has_key?(path) }
+        result[link.target] = link.evaluate(result, @formulas[index])
+      rescue ex : ArgumentError
+        raise ex unless diagnostics
+        diagnostics << "#{link.target} · #{ex.message}"
       end
       result
     end

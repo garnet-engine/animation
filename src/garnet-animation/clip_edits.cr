@@ -55,6 +55,50 @@ module Garnet::Animation
       retime(clip, refs) { |time| pivot + (time - pivot) * factor }
     end
 
+    # Distinct times move together, preserving alignment between tracks.
+    def arrange(clip : PropertyClip, refs : Enumerable(KeyRef), mode : String) : PropertyClip
+      times = refs.map(&.time).uniq!.sort!
+      return clip if times.size < 2
+      destinations = case mode
+                     when "reverse" then times.map { |time| times.first + (times.last - time) }
+                     when "distribute"
+                       times.map_with_index { |_, index| times.first + (times.last - times.first) * index / (times.size - 1) }
+                     else raise ArgumentError.new("Unknown timing mode #{mode}")
+                     end
+      mapping = times.zip(destinations).to_h
+      retime(clip, refs) { |time| mapping[time]? || mapping[times.find { |stamp| same_time?(stamp, time) } || raise ArgumentError.new("Missing key")] }
+    end
+
+    # One time splice for every track, marker and event boundary. Removing
+    # a time interval drops points inside it and contracts overlapping windows.
+    def splice(clip : PropertyClip, at : Float64, delta : Float64) : PropertyClip
+      raise ArgumentError.new("Invalid splice") unless delta.finite? && 0 <= at <= clip.duration && at - delta <= clip.duration
+      raise ArgumentError.new("Retime sprite exposures directly") if clip.sprite
+      endpoint = at + {-delta, 0.0}.max
+      shift = ->(time : Float64) { time < at ? time : {at, time + delta}.max }
+      tracks = clip.tracks.map do |track|
+        frames = track.keyframes.reject { |key| at <= key.time < endpoint }
+        raise ArgumentError.new("Splice would empty #{track.path}") if frames.empty?
+        PropertyTrack.new(track.path, frames.map { |key| key.copy_with(time: shift.call(key.time)) })
+      end
+      markers = clip.markers.reject { |mark| at <= mark.time < endpoint }.map { |mark| mark.copy_with(time: shift.call(mark.time)) }
+      events = clip.events.compact_map do |event|
+        finish = event.time + event.duration
+        next if at <= event.time < endpoint && finish <= endpoint
+        start = shift.call(event.time)
+        event.copy_with(time: start, duration: shift.call(finish) - start)
+      end
+      clip.with(duration: clip.duration + delta, tracks: tracks, markers: markers, events: events)
+    end
+
+    def transform_values(clip : PropertyClip, refs : Enumerable(KeyRef), scale : Float64, offset : Float64) : PropertyClip
+      edit_keys(clip, refs) do |key, track|
+        raise ArgumentError.new("Cannot transform held values") if track.held?
+        slopes = key.tangents.try(&.map { |tangent| tangent.copy_with(in_slope: tangent.in_slope * scale, out_slope: tangent.out_slope * scale) })
+        key.copy_with(values: key.values.map { |value| value * scale + offset }, tangents: slopes)
+      end
+    end
+
     # Sets the easing of the keys *refs* name (`"linear"`, `"hold"`,
     # `"curve"`, a named `Ease`, or `"bezier"` with *control*).
     def set_easing(clip : PropertyClip, refs : Enumerable(KeyRef), easing : String, control : Array(Float64)? = nil) : PropertyClip
