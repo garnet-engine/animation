@@ -211,3 +211,29 @@ align the reference clips by normalized distance from that contact, then add
 the transition offset. Missing contacts fall back to normalized phase sync.
 Recorded frames include per-layer clocks, outgoing states, fade progress and
 `advance_ns` (update time excluding pose evaluation and history storage).
+
+### Composing animation
+
+A property link can use a typed numeric formula such as `v + wind * 0.25`.
+Here `v` is the source and `inputs: {"wind" => "$gust"}` names another track
+or driver. Construction orders the dependencies and checks for cycles.
+Pass a diagnostics set to `PropertyClip#sample` to isolate runtime expression
+errors. ClipEdits supports arranging selected keys, transforming values and
+inserting or cutting time with events and markers.
+
+AnimationGraph accepts reusable GraphLayer definitions in `machines`. A state
+references one by name and may enable deep history. Layers and machines need
+unique names. Nested state paths use slash separators. Parent transitions
+take precedence over local routes. Timed events belong on leaves. Pass a
+named `animation_set` to GraphEvaluator to remap clip slots. Explicit overrides
+win. Audition accepts an optional source phase and leaves the running state alone.
+
+BlendSpace2D supports cartesian, directional, triangulated and direct
+interpolation. Triangles project outlying inputs to the hull. Direct mode
+takes one float parameter name per sample. Axis metadata records minimum,
+maximum, step and units for editing.
+
+SpriteSequence.slice reads RGBA8 rows, separating frames at transparent
+gutters in reading order. A packed frame stores a normalized region in the
+original image. Propagate copies pivots, anchors or hitboxes across a frame
+range without replacing the timing or region.
