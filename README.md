@@ -237,3 +237,27 @@ SpriteSequence.slice reads RGBA8 rows, separating frames at transparent
 gutters in reading order. A packed frame stores a normalized region in the
 original image. Propagate copies pivots, anchors or hitboxes across a frame
 range without replacing the timing or region.
+
+### Editing sampled motion
+
+Use `ClipEdits.filter_keys(clip, refs, mode, amount, seed: 42)` for smoothing,
+seeded noise or simplification (`smooth`, `noise`, `simplify`). Each contiguous
+selection keeps its endpoints. Held tracks stay intact. Simplification retains
+eased keys and bounds the absolute error of each linear channel at every
+original sample. `reduce_linear` provides the same reduction for baked tracks.
+
+`repeat_keys` starts a copy one frame after the selection and extends the clip
+as needed. As with paste, destination keys at matching times are replaced.
+`loop_gaps` reports value discontinuities and `close_loop` keys matching end
+values. These operations return new clips and leave the input unchanged.
+
+Transitions in each region run in descending `priority`, breaking ties by
+authored order. A running fade rejects lower-priority interruptions. A locked
+fade rejects every interruption. `switch_at` selects the eased blend weight
+at which sprites and other held values should change (default 0.5).
+
+Named sprite anchors double as sockets. `pose.socket("hand", width, height)`
+returns the offset from the pivot with mirroring applied and Y pointing up.
+Use `pose.contacts(x, y, "damage")` with normalized image coordinates for
+point tests. Each hitbox can be a box or ellipse and carries a damage,
+vulnerability or interaction category. Existing rectangles default to interaction.

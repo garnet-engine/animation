@@ -135,6 +135,108 @@ module Garnet::Animation
       end
     end
 
+    # Subdivide at the largest component error until the retained polyline
+    # is within tolerance at every original sample, including removed ones.
+    def reduce_linear(frames : Array(PropertyKeyframe), tolerance : Float64) : Array(PropertyKeyframe)
+      raise ArgumentError.new("Invalid tolerance") unless tolerance.finite? && tolerance >= 0
+      return frames.dup if frames.size < 3
+      raise ArgumentError.new("Expected linear samples") unless frames.all? { |frame| frame.easing == "linear" && !frame.literal }
+      keep = Array(Bool).new(frames.size, false)
+      keep[0] = keep[-1] = true
+      stack = [{0, frames.size - 1}]
+      while pair = stack.pop?
+        left, right = pair
+        first, last = frames[left], frames[right]
+        worst = tolerance
+        split = left
+        (left + 1...right).each do |index|
+          frame = frames[index]
+          alpha = (frame.time - first.time) / (last.time - first.time)
+          frame.values.each_with_index do |value, i|
+            error = (value - first.values[i] - alpha * (last.values[i] - first.values[i])).abs
+            if error > worst
+              worst = error
+              split = index
+            end
+          end
+        end
+        next if split == left
+        keep[split] = true
+        stack << {left, split} << {split, right}
+      end
+      frames.each_with_index.compact_map { |frame, index| frame if keep[index] }.to_a
+    end
+
+    # Only contiguous selected runs participate. Endpoints and all held
+    # values are anchors. Simplification leaves eased segments untouched.
+    def filter_keys(clip : PropertyClip, refs : Enumerable(KeyRef), mode : String, amount : Float64, seed : Int32 = 0) : PropertyClip
+      raise ArgumentError.new("Unknown filter") unless %w[smooth noise simplify].includes?(mode)
+      raise ArgumentError.new("Invalid filter amount") unless amount.finite? && amount >= 0
+      require_keys(clip, refs)
+      random = Random.new(seed.to_u64!)
+      selected = refs.group_by(&.path)
+      tracks = clip.tracks.map do |track|
+        keys = selected[track.path]? || next track
+        next track if track.held?
+        times = keys.map { |ref| track.keyframes.find! { |key| same_time?(key.time, ref.time) }.time }.to_set
+        runs = track.keyframes.chunks { |key| times.includes?(key.time) && (mode != "simplify" || key.easing == "linear" && !key.tangents) }
+        output = [] of PropertyKeyframe
+        runs.each do |chosen, run|
+          if !chosen || run.size < 3
+            output.concat(run)
+          elsif mode == "simplify"
+            output.concat(reduce_linear(run, amount))
+          else
+            filter_run(output, run, mode, amount, random)
+          end
+        end
+        PropertyTrack.new(track.path, output)
+      end
+      clip.with(tracks: tracks)
+    end
+
+    private def filter_run(output, run, mode, amount, random)
+      run.each_with_index do |frame, index|
+        if index == 0 || index == run.size - 1
+          output << frame
+          next
+        end
+        before, after = run[index - 1], run[index + 1]
+        fraction = (frame.time - before.time) / (after.time - before.time)
+        values = frame.values.map_with_index do |value, part|
+          mean = before.values[part] + fraction * (after.values[part] - before.values[part])
+          mode == "noise" ? value + amount * (random.rand * 2 - 1) : value + (mean - value) * amount.clamp(0.0, 1.0)
+        end
+        output << frame.copy_with(values: values)
+      end
+    end
+
+    def repeat_keys(clip : PropertyClip, refs : Enumerable(KeyRef)) : PropertyClip
+      data = copy_keys(clip, refs)
+      return clip if refs.empty?
+      start = refs.max_of(&.time) + 1.0 / clip.frame_rate
+      finish = start + refs.max_of(&.time) - refs.min_of(&.time)
+      paste_keys(clip.with(duration: {clip.duration, finish}.max), data, start).first
+    end
+
+    def loop_gaps(clip : PropertyClip, tolerance : Float64 = 1e-5) : Array(String)
+      clip.tracks.select do |track|
+        if track.held?
+          track.held_value(0.0) != track.held_value(clip.duration)
+        else
+          first = track.sample(0.0)
+          track.sample(clip.duration).each_with_index.any? { |value, index| (value - first[index]).abs > tolerance }
+        end
+      end.map(&.path)
+    end
+
+    def close_loop(clip : PropertyClip) : PropertyClip
+      loop_gaps(clip).reduce(clip) do |updated, path|
+        first = updated.tracks.find!(&.path.==(path)).keyframes.first
+        set_keyframe(updated, path, first.copy_with(time: clip.duration))
+      end
+    end
+
     # The keys *refs* name as clipboard JSON, with times relative to the
     # earliest one: `{"keys": [{"path", "time", "keyframe"}]}`.
     def copy_keys(clip : PropertyClip, refs : Enumerable(KeyRef)) : JSON::Any

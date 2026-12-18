@@ -65,7 +65,8 @@ module Garnet::Animation
       prefix = ""
       parts = @machines.empty? ? {path} : path.split('/')
       parts.each_with_index do |part, depth|
-        layer.transitions.each_with_index do |rule, index|
+        layer.route_order.each do |index|
+          rule = layer.transitions[index]
           next if rule.from ? rule.from != part : rule.to == part
           yield rule, index, prefix, depth
         end
