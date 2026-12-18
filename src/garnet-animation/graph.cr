@@ -575,9 +575,10 @@ module Garnet::Animation
     conditions : Array(Condition) = [] of Condition,
     has_exit_time : Bool = false,
     exit_time : Float64 = 0.9,
-    offset : Float64 = 0.0, easing : String = "linear", interruptible : Bool = true, sync_phase : Bool = false, sync_marker : String? = nil do
+    offset : Float64 = 0.0, easing : String = "linear", interruptible : Bool = true, sync_phase : Bool = false, sync_marker : String? = nil, priority : Int32 = 0, switch_at : Float64 = 0.5 do
     def validate
       raise ArgumentError.new("Invalid transition timing") unless duration.finite? && duration >= 0 && exit_time.finite? && exit_time >= 0 && 0 <= offset <= 1
+      raise ArgumentError.new("Invalid discrete switch point") unless 0.0 <= switch_at <= 1.0
       raise ArgumentError.new("Empty synchronization marker") if sync_marker.try(&.strip.empty?)
       ease
     end
@@ -600,6 +601,8 @@ module Garnet::Animation
       }
       fields["offset"] = JSON::Any.new(offset) unless offset.zero?
       fields["easing"] = JSON::Any.new(easing) unless easing == "linear"
+      fields["priority"] = JSON::Any.new(priority.to_i64) unless priority.zero?
+      fields["switch_at"] = JSON::Any.new(switch_at) unless switch_at == 0.5
       fields["interruptible"] = JSON::Any.new(false) unless interruptible
       sync_marker.try { |name| fields["sync_marker"] = JSON::Any.new(name) }
       fields["sync_phase"] = JSON::Any.new(true) if sync_phase
@@ -623,7 +626,8 @@ module Garnet::Animation
       offset = obj["offset"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f64) || raise ArgumentError.new("Expected numeric offset") } || 0.0
       new(from, to, duration, conditions, has_exit, exit_time, offset,
         obj["easing"]?.try(&.as_s) || "linear", obj["interruptible"]?.try(&.as_bool) != false,
-        obj["sync_phase"]?.try(&.as_bool) || false, obj["sync_marker"]?.try(&.as_s)).tap(&.validate)
+        obj["sync_phase"]?.try(&.as_bool) || false, obj["sync_marker"]?.try(&.as_s),
+        obj["priority"]?.try(&.as_i) || 0, obj["switch_at"]?.try { |v| v.as_f? || v.as_i.to_f64 } || 0.5).tap(&.validate)
     rescue TypeCastError
       raise ArgumentError.new("Invalid transition options")
     end
@@ -661,6 +665,7 @@ module Garnet::Animation
     getter states : Array(StateNode)
     @by_name : Hash(String, StateNode)
     getter transitions : Array(Transition)
+    getter route_order : Array(Int32)
     getter weight : Float32
     getter? additive : Bool
     getter mask : BoneMask?
@@ -674,6 +679,7 @@ module Garnet::Animation
       @states = states.to_a
       @by_name = @states.to_h { |state| {state.name, state} }
       @transitions = transitions.to_a
+      @route_order = @transitions.each_index.to_a.sort_by { |i| {-@transitions[i].priority.to_i64, i} }
       names = Set(String).new
       @states.each do |state|
         state.events.each(&.validate)
@@ -819,7 +825,8 @@ module Garnet::Animation
     mask : BoneMask?,
     from_samples : Array(ClipSample)?,
     to_samples : Array(ClipSample),
-    blend_alpha : Float32
+    blend_alpha : Float32,
+    switch_at : Float32 = 0.5_f32
 
   record Decision, layer : String, index : Int32, from : String, to : String, reason : String do
     def taken? : Bool
@@ -990,7 +997,7 @@ module Garnet::Animation
       start = phase * state_duration(source)
       LayerEvaluation.new(layer_name, dest.name, layer.weight, layer.additive?, layer.mask,
         sample_state(source, start + seconds * effective_speed(source)),
-        sample_state(dest, destination_start(transition, phase, source, dest) + seconds * effective_speed(dest)), transition.amount(amount))
+        sample_state(dest, destination_start(transition, phase, source, dest) + seconds * effective_speed(dest)), transition.amount(amount), transition.switch_at.to_f32)
     end
 
     def normalized_time(layer_name : String) : Float64
@@ -1009,7 +1016,7 @@ module Garnet::Animation
           from_samples = sample_state(@graph.leaf(layer, out_name), rt.outgoing_elapsed)
           alpha = rt.fade_duration > 0.0 ? (rt.fade_elapsed / rt.fade_duration).clamp(0.0, 1.0).to_f32 : 1.0_f32
           alpha = rt.fade_rule.try(&.amount(alpha.to_f64)) || alpha
-          LayerEvaluation.new(layer.name, rt.current, layer.weight, layer.additive?, layer.mask, from_samples, to_samples, alpha)
+          LayerEvaluation.new(layer.name, rt.current, layer.weight, layer.additive?, layer.mask, from_samples, to_samples, alpha, rt.fade_rule.try(&.switch_at.to_f32) || 0.5_f32)
         else
           LayerEvaluation.new(layer.name, rt.current, layer.weight, layer.additive?, layer.mask, nil, to_samples, 1.0_f32)
         end
@@ -1042,7 +1049,10 @@ module Garnet::Animation
     end
 
     private def block_reason(rt : LayerRuntime, transition : Transition, normalized : Float64) : String?
-      return "locked" if rt.fade_rule.try(&.interruptible) == false
+      if active = rt.fade_rule
+        return "locked" unless active.interruptible
+        return "priority" if transition.priority < active.priority
+      end
       return "exit time" if transition.has_exit_time && normalized < transition.exit_time
       transition.conditions.find { |cond| !cond.satisfied?(@parameters) }.try(&.parameter)
     end

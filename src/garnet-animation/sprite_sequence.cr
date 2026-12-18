@@ -4,11 +4,20 @@ module Garnet::Animation
   alias SpritePoint = Tuple(Float64, Float64)
   alias SpriteRect = Tuple(Float64, Float64, Float64, Float64)
 
+  record SpriteCollision, category : String = "interaction", shape : String = "box" do
+    include JSON::Serializable
+
+    def validate
+      raise ArgumentError.new("Invalid collision category") unless %w[damage interaction vulnerability].includes?(category)
+      raise ArgumentError.new("Invalid collision shape") unless %w[box ellipse].includes?(shape)
+    end
+  end
+
   record SpriteFrame, column : Int32, duration : Float64,
     pivot : SpritePoint = {0.5, 1.0},
     anchors : Hash(String, SpritePoint) = {} of String => SpritePoint,
     hitboxes : Hash(String, SpriteRect) = {} of String => SpriteRect,
-    region : SpriteRect? = nil do
+    region : SpriteRect? = nil, collisions : Hash(String, SpriteCollision) = {} of String => SpriteCollision do
     include JSON::Serializable
 
     private def validate_region
@@ -25,6 +34,10 @@ module Garnet::Animation
       raise ArgumentError.new("Invalid frame duration") unless duration.finite? && duration > 0
       raise ArgumentError.new("Invalid pivot") unless pivot.all?(&.finite?)
       validate_region
+      collisions.each do |name, collision|
+        raise ArgumentError.new("Missing hitbox #{name}") unless hitboxes.has_key?(name)
+        collision.validate
+      end
       anchors.each do |name, point|
         raise ArgumentError.new("Invalid anchor") if name.strip.empty? || !point.all?(&.finite?)
       end
@@ -52,6 +65,23 @@ module Garnet::Animation
       rect = frame.hitboxes[name]? || return
       x, y, w, h = rect
       {mirror ? 1.0 - x - w : x, y, w, h}
+    end
+
+    # Offset in sprite-local units, positive Y up, relative to the mirrored pivot.
+    def socket(name : String, width : Number = 1, height : Number = 1) : SpritePoint?
+      point = anchor(name) || return
+      {(point[0] - pivot[0]) * width, (pivot[1] - point[1]) * height}
+    end
+
+    def contacts(x : Float64, y : Float64, category : String? = nil) : Array(String)
+      frame.hitboxes.keys.select do |name|
+        collision = frame.collisions.fetch(name, SpriteCollision.new)
+        next false if category && collision.category != category
+        left, top, width, height = hitbox(name) || next false
+        dx = 2 * (x - left) / width - 1
+        dy = 2 * (y - top) / height - 1
+        collision.shape == "ellipse" ? dx * dx + dy * dy <= 1.0 : dx.abs <= 1 && dy.abs <= 1
+      end
     end
 
     private def reflect(point : SpritePoint) : SpritePoint
@@ -108,10 +138,11 @@ module Garnet::Animation
       range.each do |dest|
         frame = frames[dest]
         updated[dest] = case field
-                        when "pivot"    then frame.copy_with(pivot: source.pivot)
-                        when "anchors"  then frame.copy_with(anchors: frame.anchors.merge(source.anchors))
-                        when "hitboxes" then frame.copy_with(hitboxes: frame.hitboxes.merge(source.hitboxes))
-                        else                 raise ArgumentError.new("Unknown sprite field")
+                        when "pivot"   then frame.copy_with(pivot: source.pivot)
+                        when "anchors" then frame.copy_with(anchors: frame.anchors.merge(source.anchors))
+                        when "hitboxes" then frame.copy_with(hitboxes: frame.hitboxes.merge(source.hitboxes),
+                          collisions: frame.collisions.reject { |name, _| source.hitboxes.has_key?(name) }.merge(source.collisions))
+                        else raise ArgumentError.new("Unknown sprite field")
                         end
       end
       SpriteSequence.new(texture, columns, rows, updated, directions.dup)
