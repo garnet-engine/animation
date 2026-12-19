@@ -261,3 +261,9 @@ returns the offset from the pivot with mirroring applied and Y pointing up.
 Use `pose.contacts(x, y, "damage")` with normalized image coordinates for
 point tests. Each hitbox can be a box or ellipse and carries a damage,
 vulnerability or interaction category. Existing rectangles default to interaction.
+
+Sprite sequences can bind stable target IDs to named frame anchors in
+`attachments`, e.g. `{"rope":"hand"}`. Sample `pose.attachment("rope", width, height)`
+for a mirrored, pivot-relative offset in local units. A missing anchor on
+one frame releases that target for the frame. Validation rejects bindings
+that never resolve on the sheet. Legacy sheets have no attachments.

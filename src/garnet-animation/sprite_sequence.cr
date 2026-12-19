@@ -52,7 +52,13 @@ module Garnet::Animation
   end
 
   record SpritePose, texture : String, columns : Int32, rows : Int32, index : Int32,
-    frame : SpriteFrame, row : Int32, mirror : Bool do
+    frame : SpriteFrame, row : Int32, mirror : Bool,
+    attachments : Hash(String, String) = {} of String => String do
+    # Targets are stable scene node IDs or endpoints supplied by a game rig.
+    def attachment(target : String, width : Number = 1, height : Number = 1) : SpritePoint?
+      attachments[target]?.try { |name| socket(name, width, height) }
+    end
+
     def pivot : SpritePoint
       reflect(frame.pivot)
     end
@@ -97,7 +103,10 @@ module Garnet::Animation
     getter frames : Array(SpriteFrame)
     getter directions : Hash(String, SpriteDirection)
 
-    def initialize(@texture, @columns, @rows, @frames, @directions = {} of String => SpriteDirection)
+    getter attachments = {} of String => String
+
+    def initialize(@texture, @columns, @rows, @frames, @directions = {} of String => SpriteDirection,
+                   @attachments = {} of String => String)
       validate
     end
 
@@ -145,7 +154,7 @@ module Garnet::Animation
                         else raise ArgumentError.new("Unknown sprite field")
                         end
       end
-      SpriteSequence.new(texture, columns, rows, updated, directions.dup)
+      SpriteSequence.new(texture, columns, rows, updated, directions.dup, attachments.dup)
     end
 
     def self.grid(texture : String, width : Int32, height : Int32, cell_width : Int32, cell_height : Int32, fps : Float64) : self
@@ -162,6 +171,10 @@ module Garnet::Animation
     def validate
       raise ArgumentError.new("Invalid sprite sheet") if texture.strip.empty? || frames.empty? || !(1 <= columns <= 32 && 1 <= rows <= 32)
       frames.each(&.validate(columns))
+      attachments.each do |target, anchor|
+        raise ArgumentError.new("Missing sprite target") if target.strip.empty?
+        raise ArgumentError.new("Missing socket #{anchor} for #{target}") unless frames.any?(&.anchors.has_key?(anchor))
+      end
       directions.each do |name, dir|
         raise ArgumentError.new("Invalid direction") if name.strip.empty? || !(0 <= dir.row < rows)
       end
@@ -175,7 +188,7 @@ module Garnet::Animation
       dir = directions[direction]? || directions["down"]? || SpriteDirection.new(0)
       finish = 0.0
       index = frames.index { |frame| time < (finish += frame.duration) } || frames.size - 1
-      SpritePose.new(texture, columns, rows, index, frames[index], dir.row, dir.mirror)
+      SpritePose.new(texture, columns, rows, index, frames[index], dir.row, dir.mirror, attachments)
     end
   end
 end
