@@ -126,3 +126,17 @@ describe "nested transition audition" do
     evaluator.current_state("body").should eq("idle")
   end
 end
+
+describe A::SpriteSequence do
+  it "preserves prop bindings through editing and mirrors offsets around each frame pivot" do
+    frame = A::SpriteFrame.new(0, 0.5, {0.25, 0.75}, {"hand" => {0.75, 0.25}})
+    sheet = A::SpriteSequence.new("koa", 2, 1, [frame, A::SpriteFrame.new(1, 0.5)],
+      {"left" => A::SpriteDirection.new(0, true)}, {"rope" => "hand"})
+    sheet.pose(0.0).attachment("rope", 2, 3).should eq({1.0, 1.5})
+    sheet.pose(0.5).attachment("rope").should be_nil
+    edited = A::SpriteSequence.from_json(sheet.propagate(0, "anchors").to_json)
+    edited.pose(0.5, "left").attachment("rope", 2, 3).should eq({-0.5, 2.25})
+    edited.attachments["rope"] = "absent"
+    expect_raises(ArgumentError, /Missing socket/) { edited.validate }
+  end
+end
